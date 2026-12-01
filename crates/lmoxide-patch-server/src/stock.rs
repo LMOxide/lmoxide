@@ -56,24 +56,74 @@ pub struct StockState {
 
 /// Fallback for files the archived client lacks: Funcom's patch server (still online as of
 /// 2026-10) with a local cache, so each file is downloaded at most once.
+///
+/// Anyone can make the patch server ask upstream, so fetches are bounded: paths of plain
+/// characters only, [`UPSTREAM_TIMEOUT`], at most [`MAX_UPSTREAM_BYTES`] per file,
+/// [`UPSTREAM_FETCHES`] at a time, and a miss isn't asked again for [`MISS_TTL`].
 pub struct Upstream {
     pub base: String,
     pub cache: PathBuf,
-    pub client: reqwest::Client,
+    client: reqwest::Client,
+    fetches: tokio::sync::Semaphore,
+    /// Paths upstream didn't have (or failed), and when: not asked again for [`MISS_TTL`].
+    misses: std::sync::Mutex<HashMap<String, std::time::Instant>>,
 }
 
+/// How long one upstream request may take, body included.
+const UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Largest file taken from upstream (its biggest RDB resources are a few MB).
+const MAX_UPSTREAM_BYTES: usize = 64 << 20;
+/// Upstream requests running at once.
+const UPSTREAM_FETCHES: usize = 4;
+/// How long an upstream miss is remembered.
+const MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Misses remembered at most (expired ones are dropped first, then all of them).
+const MAX_MISSES: usize = 10_000;
+
 impl Upstream {
+    pub fn new(base: &str, cache: PathBuf) -> anyhow::Result<Self> {
+        Ok(Self {
+            base: base.trim_end_matches('/').to_string(),
+            cache,
+            client: reqwest::Client::builder().timeout(UPSTREAM_TIMEOUT).build()?,
+            fetches: tokio::sync::Semaphore::new(UPSTREAM_FETCHES),
+            misses: Default::default(),
+        })
+    }
+
     /// `rel` is relative to `HttpPatchAddr`, e.g. `rdb/res/1c/7/c6c1...`.
     async fn get(&self, rel: &str) -> Option<Vec<u8>> {
-        if rel.split('/').any(|p| p == ".." || p.is_empty()) {
+        if !upstream_path_ok(rel) {
             return None;
         }
         let cached = self.cache.join(rel);
         if let Ok(data) = tokio::fs::read(&cached).await {
             return Some(decode_ioz(data));
         }
+        if self.missed(rel) {
+            return None;
+        }
+        let _permit = self.fetches.acquire().await.ok()?;
+        // fetched by another request while this one waited
+        if let Ok(data) = tokio::fs::read(&cached).await {
+            return Some(decode_ioz(data));
+        }
+        let Some(raw) = self.fetch(rel).await else {
+            self.miss(rel);
+            return None;
+        };
+        let data = decode_ioz(raw);
+        if let Some(parent) = cached.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let _ = tokio::fs::write(&cached, &data).await;
+        Some(data)
+    }
+
+    /// The file's body from upstream, if it has it and it isn't too large.
+    async fn fetch(&self, rel: &str) -> Option<Vec<u8>> {
         let url = format!("{}/{rel}", self.base);
-        let resp = match self.client.get(&url).send().await {
+        let mut resp = match self.client.get(&url).send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 warn!(%url, status = %r.status(), "upstream miss");
@@ -84,15 +134,70 @@ impl Upstream {
                 return None;
             }
         };
-        let data = decode_ioz(resp.bytes().await.ok()?.to_vec());
-        info!(%url, len = data.len(), "fetched from upstream");
-        if let Some(parent) = cached.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+        if resp.content_length().is_some_and(|n| n > MAX_UPSTREAM_BYTES as u64) {
+            warn!(%url, len = resp.content_length(), "upstream file too large, refused");
+            return None;
         }
-        let _ = tokio::fs::write(&cached, &data).await;
-        Some(data)
+        let mut body = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_UPSTREAM_BYTES => body.extend_from_slice(&chunk),
+                Ok(Some(_)) => {
+                    warn!(%url, "upstream file too large, dropped");
+                    return None;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(%url, "upstream error: {e}");
+                    return None;
+                }
+            }
+        }
+        info!(%url, len = body.len(), "fetched from upstream");
+        Some(body)
+    }
+
+    fn missed(&self, rel: &str) -> bool {
+        let mut misses = self.misses.lock().unwrap();
+        match misses.get(rel) {
+            Some(t) if t.elapsed() < MISS_TTL => true,
+            Some(_) => {
+                misses.remove(rel);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn miss(&self, rel: &str) {
+        let mut misses = self.misses.lock().unwrap();
+        if misses.len() >= MAX_MISSES {
+            misses.retain(|_, t| t.elapsed() < MISS_TTL);
+            if misses.len() >= MAX_MISSES {
+                misses.clear();
+            }
+        }
+        misses.insert(rel.to_string(), std::time::Instant::now());
     }
 }
+
+/// Whether `rel` may be asked of upstream and cached under that name: segments of letters,
+/// digits, `.`, `_` and `-`, none empty, `.` or `..`. (Anything else, `#`, `?` and `%`
+/// included, could make upstream answer with a real file that gets cached under a new name
+/// on every request.)
+fn upstream_path_ok(rel: &str) -> bool {
+    rel.len() <= 512
+        && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+        && rel.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+}
+
+/// A hash part of a content-addressed path: hex digits only.
+fn is_hex(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Largest decoded `IOz1` payload accepted (its header's size is a client-sent u32).
+const MAX_IOZ_SIZE: usize = 256 << 20;
 
 /// Funcom's patch server sends resources as `"IOz1" + u32 LE size + zlib`. The client's
 /// on-demand loader expects them uncompressed (as stored in the local RDB, where the file name
@@ -103,8 +208,12 @@ fn decode_ioz(data: Vec<u8>) -> Vec<u8> {
         return data;
     }
     let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-    let mut out = Vec::with_capacity(size);
-    match flate2::read::ZlibDecoder::new(&data[8..]).read_to_end(&mut out) {
+    if size > MAX_IOZ_SIZE {
+        warn!(size, "IOz1 payload too large, passing through");
+        return data;
+    }
+    let mut out = Vec::with_capacity(size.min(data.len() * 4));
+    match flate2::read::ZlibDecoder::new(&data[8..]).take(size as u64 + 1).read_to_end(&mut out) {
         Ok(_) if out.len() == size => out,
         r => {
             warn!(?r, expected = size, got = out.len(), "bad IOz1 payload, passing through");
@@ -320,7 +429,11 @@ pub async fn rdb_resource(
     State(app): State<Arc<App>>,
     Path((a, b, rest)): Path<(String, String, String)>,
 ) -> Response {
-    let hash = format!("{a}{b}{rest}").to_ascii_lowercase();
+    if ![&a, &b, &rest].iter().all(|p| is_hex(p)) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (a, b, rest) = (a.to_ascii_lowercase(), b.to_ascii_lowercase(), rest.to_ascii_lowercase());
+    let hash = format!("{a}{b}{rest}");
     let found = app.stock().rdb.get(&hash).cloned();
     if let Some(p) = found {
         return send_file(p).await;
@@ -335,6 +448,10 @@ pub async fn rdb_resource(
 }
 
 pub async fn full_file(State(app): State<Arc<App>>, Path(hash): Path<String>) -> Response {
+    if !is_hex(&hash) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let hash = hash.to_ascii_lowercase();
     let found = app.stock().full.get(&hash.to_ascii_lowercase()).cloned();
     match found {
         Some(data) => {
@@ -743,6 +860,41 @@ fn index_rdb(rdb: &std::path::Path) -> HashMap<String, PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_paths_are_plain() {
+        for ok in ["rdb/res/1c/7/c6c1", "rdb/full/abc", "lmo_live/Data/Some_File-1.bin"] {
+            assert!(upstream_path_ok(ok), "{ok}");
+        }
+        for bad in ["abc#x", "abc?x", "ABC%2e", "a\\b", "a\0b", "a/../b", "a/./b", "a//b", "/a", "a/", "", "a b"] {
+            assert!(!upstream_path_ok(bad), "{bad:?}");
+        }
+        assert!(is_hex("C6c1") && !is_hex("c6c1#x") && !is_hex("") && !is_hex(&"a".repeat(65)));
+    }
+
+    #[tokio::test]
+    async fn upstream_refuses_odd_paths_before_the_cache_and_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        // nothing listens on port 9
+        let u = Upstream::new("http://127.0.0.1:9", dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(dir.path().join("rdb")).unwrap();
+        std::fs::write(dir.path().join("rdb/ok"), b"cached").unwrap();
+        std::fs::write(dir.path().join("rdb/ok#x"), b"cached").unwrap();
+        assert_eq!(u.get("rdb/ok").await.as_deref(), Some(&b"cached"[..]));
+        assert_eq!(u.get("rdb/ok#x").await, None);
+        // a miss is remembered: not asked again
+        assert_eq!(u.get("rdb/missing").await, None);
+        assert!(u.missed("rdb/missing"));
+        assert!(!dir.path().join("rdb/missing").exists());
+    }
+
+    #[test]
+    fn ioz1_size_is_capped() {
+        let mut packed = b"IOz1".to_vec();
+        packed.extend_from_slice(&u32::MAX.to_le_bytes());
+        packed.extend_from_slice(b"junk");
+        assert_eq!(decode_ioz(packed.clone()), packed);
+    }
 
     #[test]
     fn ioz1_roundtrip() {
