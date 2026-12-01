@@ -76,6 +76,11 @@ A game account can be linked to one Discord account (`Account.discord_id`, a str
 - **Roles → GM levels**: `GET /v1/discord/links` lists every linked account with its GM level;
   `PATCH /v1/discord/links/{discord_id} {gm_level}` sets it (linked accounts only; from the next
   game login). `DELETE /v1/discord/links/{discord_id}` unlinks and revokes the account's keys.
+- **Staff above `--discord-max-gm-level`** (default: one below `--admin-gm-level`, so 3): the
+  `discord` scope can't give that level (register, PATCH), nor change, make keys for or send
+  sign-in codes to accounts above it (403 `gm_level_too_high`). The bot's key is then not as
+  good as an admin key; admins get their level and keys from `lmoxide-server account` or an
+  admin key. `--discord-max-gm-level 4` lets the bot manage admins as before.
 
 **Attribution** (with a shared key): send `X-On-Behalf-Of: discord:<user name> (<user id>)` with every moderation
 call. The audit log then records `api-key:discord-bot for discord:<name> (<id>)` instead of just
