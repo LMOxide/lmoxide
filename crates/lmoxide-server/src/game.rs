@@ -408,7 +408,8 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 // `claimed` is the character: the login cookie's account must own it (an
                 // account's first character has the account's id)
                 let ip_key = format!("ip:{}", conn.peer.ip());
-                let session = state::or_log(state::db().game_session(cookie), "session", None);
+                let session_mode = state::or_log(state::db().game_session_mode(cookie), "session", None);
+                let session = session_mode.as_ref().map(|(a, _)| *a);
                 let owner = state::or_log(state::db().character_account(claimed), "character", None).unwrap_or(claimed);
                 let account = (crate::security::allowed(&ip_key) && session.is_some() && session == Some(owner))
                     .then(|| state::or_log(state::db().account(owner), "account", None))
@@ -427,6 +428,16 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                     conn.send_as(Some(claimed), Endpoint::GameserverToClientRPC, client::ACK_AUTHENTICATE, args).await?;
                     return Ok(());
                 };
+                // a world editor character only with a world editor login, by an account that
+                // may still edit (one demoted since keeps its character, not the editor's rights)
+                let cookie_mode = session_mode.and_then(|(_, m)| crate::instance::Mode::parse(&m)).unwrap_or(crate::instance::Mode::Progression);
+                if !editor_login_ok(crate::instance::Mode::of_character(&saved), cookie_mode, account.gm_level.max(cfg.default_gm_level), cfg.world_editor_gm_level) {
+                    warn!(character = claimed, account = account.id, mode = cookie_mode.id(), "Authenticate2 refused: a world editor character needs a world editor login and level");
+                    crate::security::failed(&ip_key);
+                    let args = Writer::new().i32(0).finish();
+                    conn.send_as(Some(claimed), Endpoint::GameserverToClientRPC, client::ACK_AUTHENTICATE, args).await?;
+                    return Ok(());
+                }
                 character = claimed;
                 conn.authenticated = true;
                 // (chat finds the character by the account)
@@ -3950,9 +3961,30 @@ pub fn create_game_object(id: Id32, playfield: Pf, pos: [f32; 3]) -> bytes::Byte
     iir::record("UpdateMessage", id, false, |w| id.write(w.u8(0)).u32(playfield.key()).blob(&object))
 }
 
+/// Whether a character of mode `character` may be played with a login cookie for mode `login`
+/// by an account at `gm_level`: world editor characters only from a world editor login, at
+/// `--world-editor-gm-level` or above (as the universe agent checks at login).
+fn editor_login_ok(character: crate::instance::Mode, login: crate::instance::Mode, gm_level: u32, editor_level: u32) -> bool {
+    if character.rules().editor { login.rules().editor && gm_level >= editor_level } else { !login.rules().editor }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_characters_need_an_editor_login() {
+        use crate::instance::Mode;
+        let editor = Mode::ALL.into_iter().find(|m| m.rules().editor).unwrap();
+        let play = Mode::Progression;
+        assert!(editor_login_ok(editor, editor, 2, 2));
+        // demoted, or a play login (any account may have one) with an old editor character
+        assert!(!editor_login_ok(editor, editor, 1, 2));
+        assert!(!editor_login_ok(editor, play, 4, 2));
+        assert!(!editor_login_ok(play, editor, 4, 2));
+        assert!(editor_login_ok(play, play, 0, 2));
+        assert!(editor_login_ok(Mode::Maxed, play, 0, 2));
+    }
 
     #[test]
     fn gm_bits_leave_damage_to_the_server() {
