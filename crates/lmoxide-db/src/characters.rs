@@ -5,16 +5,18 @@ use serde::Serialize;
 
 use crate::{Db, Error, Result, now};
 
-/// A character name: 1 to 3 words of at most 32 characters each, without control characters.
-/// Returns it with its words separated by single spaces.
+/// A character name: 1 to 3 words of at most 32 letters, digits, `'` or `-` each (the creation
+/// screen's names are letters only). Names are shown to other players and posted by the Discord
+/// bot, so nothing else: no markup, brackets or control characters. Returns it with its words
+/// separated by single spaces.
 pub fn validate_character_name(name: &str) -> Result<String> {
     let words: Vec<&str> = name.split_whitespace().collect();
     let ok = (1..=3).contains(&words.len())
-        && words.iter().all(|w| w.chars().count() <= 32 && !w.chars().any(char::is_control));
+        && words.iter().all(|w| w.chars().count() <= 32 && w.chars().all(|c| c.is_alphanumeric() || c == '\'' || c == '-'));
     if ok {
         Ok(words.join(" "))
     } else {
-        Err(Error::Invalid("character names are 1-3 words of up to 32 characters".into()))
+        Err(Error::Invalid("character names are 1-3 words of up to 32 letters, digits, ' or -".into()))
     }
 }
 
@@ -413,9 +415,11 @@ impl Db {
         Ok(name)
     }
 
-    /// Gives a character `name` as it is (the creation screen's pick); [`Error::NameTaken`] if
-    /// another account's character has it.
+    /// Gives a character `name` (the creation screen's pick, checked with
+    /// [`validate_character_name`] as every name is); [`Error::NameTaken`] if another account's
+    /// character has it.
     pub fn set_character_name(&self, id: u32, name: &str) -> Result<()> {
+        let name = validate_character_name(name)?;
         let n = self.conn().execute("UPDATE characters SET name = ?2 WHERE id = ?1", params![id, name]).map_err(name_taken)?;
         if n == 0 { Err(Error::NotFound("character")) } else { Ok(()) }
     }
@@ -606,6 +610,14 @@ mod tests {
         assert!(matches!(db.rename_character(b.id, "One Two Three Four"), Err(Error::Invalid(_))));
         assert!(matches!(db.rename_character(b.id, &"x".repeat(33)), Err(Error::Invalid(_))));
         assert!(matches!(db.rename_character(12345, "Nobody"), Err(Error::NotFound(_))));
+        // the creation screen's path checks too: no newlines, markup or links
+        db.set_character_name(b.id, "Line\nBreak").unwrap();
+        assert_eq!(db.character_name(b.id).unwrap().as_deref(), Some("Line Break"), "whitespace is normalized");
+        for bad in ["a\u{7}b", "[x](y)", "**Admin**", "a\u{200b}b", "<@123>", "#heading"] {
+            assert!(matches!(db.set_character_name(b.id, bad), Err(Error::Invalid(_))), "{bad:?}");
+        }
+        db.set_character_name(b.id, "Zoë O'Brick-Smith").unwrap();
+        assert_eq!(db.character_name(b.id).unwrap().as_deref(), Some("Zoë O'Brick-Smith"));
     }
 
     pub(crate) fn blank() -> Character {
