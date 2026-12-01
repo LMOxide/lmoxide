@@ -92,7 +92,7 @@ pub async fn listen(addr: SocketAddr, max_per_ip: u32, proxies: Vec<ipnet::IpNet
             };
             async move {
                 let _guard = guard;
-                match handle(sock).await {
+                match handle(sock, peer).await {
                     Ok(()) => info!("disconnected"),
                     Err(e) => warn!("chat connection error: {e:#}"),
                 }
@@ -103,7 +103,7 @@ pub async fn listen(addr: SocketAddr, max_per_ip: u32, proxies: Vec<ipnet::IpNet
     }
 }
 
-async fn handle(sock: TcpStream) -> anyhow::Result<()> {
+async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
     let (rd, mut wr) = sock.into_split();
     let mut lines = FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_LINE));
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
@@ -129,7 +129,7 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
                 match cmd.to_ascii_uppercase().as_str() {
                     "PASS" => {
                         let cookie: u32 = rest.trim_start_matches(':').trim().parse().unwrap_or(0);
-                        let logged_in = crate::state::or_log(crate::state::db().game_session(cookie), "session", None);
+                        let logged_in = chat_login(cookie, peer.ip());
                         // chat is addressed to characters: the one the account plays
                         login = logged_in;
                         account = logged_in.map(crate::sessions::character_of);
@@ -215,6 +215,39 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The account whose cookie a `PASS` presents, from the address its game login came from.
+/// Refused cookies count as failures of the address (as on the territory and game ports), so
+/// cookies can't be guessed here faster than there.
+fn chat_login(cookie: u32, peer: std::net::IpAddr) -> Option<u32> {
+    let ip_key = format!("ip:{peer}");
+    if !crate::security::allowed(&ip_key) {
+        warn!("chat login refused: too many failures from this address");
+        return None;
+    }
+    let db = crate::state::db();
+    let account = crate::state::or_log(db.game_session(cookie), "session", None);
+    // the cookie goes to the address that logged in (universe.rs records it)
+    let login_ip = account.and_then(|a| crate::state::or_log(db.account(a), "account", None)).and_then(|a| a.last_login_ip);
+    let account = account.filter(|_| same_client(login_ip.as_deref(), peer));
+    if account.is_none() {
+        crate::security::failed(&ip_key);
+    }
+    account
+}
+
+/// Whether `peer` is the address a game login came from (`login_ip`; any if none is recorded).
+/// IPv6 addresses match within their /64, where privacy addresses change.
+fn same_client(login_ip: Option<&str>, peer: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    let Some(login) = login_ip.and_then(|ip| ip.parse::<IpAddr>().ok()) else {
+        return login_ip.is_none();
+    };
+    match (login.to_canonical(), peer.to_canonical()) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
+        (a, b) => a == b,
+    }
 }
 
 async fn join(account: u32, nick: &str, channel: &str, wr: &mut tokio::net::tcp::OwnedWriteHalf) -> std::io::Result<()> {
@@ -426,6 +459,40 @@ pub fn broadcast(sender: u32, text: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_client_compares_the_login_address() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(same_client(Some("198.51.100.7"), ip("198.51.100.7")));
+        assert!(same_client(Some("198.51.100.7"), ip("::ffff:198.51.100.7")));
+        assert!(!same_client(Some("198.51.100.7"), ip("198.51.100.8")));
+        assert!(same_client(Some("2001:db8:1:2::5"), ip("2001:db8:1:2:aaaa::9")));
+        assert!(!same_client(Some("2001:db8:1:3::5"), ip("2001:db8:1:2::5")));
+        // no login recorded: nothing to compare with
+        assert!(same_client(None, ip("198.51.100.7")));
+        assert!(!same_client(Some("garbage"), ip("198.51.100.7")));
+    }
+
+    #[test]
+    fn chat_cookies_are_bound_to_the_login_address_and_throttled() {
+        crate::state::init_for_tests();
+        let db = crate::state::db();
+        let a = db.create_account("chat-cookie-owner", Some("password1"), 0).unwrap();
+        db.record_login(a.id, "198.51.100.20").unwrap();
+        let cookie = db.create_game_session(a.id, 60).unwrap();
+        let home: std::net::IpAddr = "198.51.100.20".parse().unwrap();
+        let other: std::net::IpAddr = "203.0.113.20".parse().unwrap();
+        assert_eq!(chat_login(cookie, home), Some(a.id));
+        // the right cookie from another address is refused, and counts as a failure
+        assert_eq!(chat_login(cookie, other), None);
+        // guesses lock the address out, after which even a valid cookie is refused
+        let guesser: std::net::IpAddr = "203.0.113.21".parse().unwrap();
+        db.record_login(a.id, "203.0.113.21").unwrap();
+        for n in 0..10u32 {
+            assert_eq!(chat_login(cookie.wrapping_add(n + 1).max(1), guesser), None);
+        }
+        assert_eq!(chat_login(cookie, guesser), None);
+    }
 
     #[test]
     fn a_chat_that_connected_first_follows_the_game_login() {
