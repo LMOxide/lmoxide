@@ -141,10 +141,23 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
                         CLIENTS.lock().unwrap().insert(a, tx.clone());
                     }
                     "NICK" => {
-                        nick = rest.trim().to_string();
+                        let wanted = rest.trim().trim_start_matches(':');
+                        // it goes into every line others receive from us: one IRC word only
+                        if !valid_nick(wanted) {
+                            warn!(len = wanted.len(), "chat: NICK refused, not a plain nick");
+                            break;
+                        }
+                        nick = wanted.to_string();
                         info!(%nick, "chat nick");
                     }
                     "USER" => {
+                        // tells go by nick: one character's only
+                        if let Some(a) = account
+                            && NICKS.lock().unwrap().iter().any(|(&other, n)| other != a && n.eq_ignore_ascii_case(&nick))
+                        {
+                            warn!(%nick, "chat: nick in use by another character, refused");
+                            break;
+                        }
                         send(&mut wr, &format!(":lmo 001 {nick} :Welcome to LEGO Minifigures Online")).await?;
                         if let Some(a) = account {
                             NICKS.lock().unwrap().insert(a, nick.clone());
@@ -176,6 +189,8 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
                     "FILTEREDPRIVMSG" | "PRIVMSG" => {
                         let (target, text) = rest.split_once(" :").unwrap_or((rest, ""));
                         let target = target.split_whitespace().next().unwrap_or("");
+                        // (a line ends at \n; a \r inside one would end it early for others)
+                        let text = &text.replace('\r', " ");
                         info!(%nick, %target, %text, "chat message");
                         if let Some(a) = account
                             && crate::devcmd::is_command(text)
@@ -215,6 +230,12 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a client's `NICK` can be used as it is: one IRC word (the client's is
+/// `<name>-<PlayerID>`), without characters that end or restructure a line's prefix.
+fn valid_nick(nick: &str) -> bool {
+    (1..=64).contains(&nick.len()) && !nick.chars().any(|c| c.is_whitespace() || c.is_control() || "!@:#,*?".contains(c))
 }
 
 async fn join(account: u32, nick: &str, channel: &str, wr: &mut tokio::net::tcp::OwnedWriteHalf) -> std::io::Result<()> {
@@ -324,10 +345,15 @@ pub fn rejoin(character: u32) {
 /// keeps the name it logged in with).
 fn tell(from: u32, nick: &str, target: &str, text: &str) {
     let named = crate::sessions::character_named(target);
-    let found = NICKS.lock().unwrap().iter().find_map(|(&a, n)| {
-        let name = n.rsplit_once('-').map_or(n.as_str(), |(name, _)| name);
-        (named == Some(a) || n.eq_ignore_ascii_case(target) || name.eq_ignore_ascii_case(target)).then(|| (a, n.clone()))
-    });
+    let found = {
+        let nicks = NICKS.lock().unwrap();
+        // the character with that name, else the nick, else a nick's name part: the same one
+        // every time, whatever the map's order
+        let by = |m: &dyn Fn(u32, &str) -> bool| nicks.iter().filter(|(a, n)| m(**a, n)).min_by_key(|(a, _)| **a).map(|(a, n)| (*a, n.clone()));
+        by(&|a, _| named == Some(a))
+            .or_else(|| by(&|_, n| n.eq_ignore_ascii_case(target)))
+            .or_else(|| by(&|_, n| n.rsplit_once('-').map_or(n, |(name, _)| name).eq_ignore_ascii_case(target)))
+    };
     match found {
         Some((to, to_nick)) => {
             if let Some(tx) = CLIENTS.lock().unwrap().get(&to) {
@@ -426,6 +452,37 @@ pub fn broadcast(sender: u32, text: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nicks_are_one_plain_word() {
+        assert!(valid_nick("Sparky-50001"));
+        for bad in ["", "a b", "a\rb", "Server!u@1.0.0", "x:y", "#chan", "a,b", &"x".repeat(65)] {
+            assert!(!valid_nick(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tells_go_to_the_named_character_first() {
+        NICKS.lock().unwrap().insert(9_200_002, "Tellme-9200002".into());
+        NICKS.lock().unwrap().insert(9_200_001, "tellme-1".into());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        CLIENTS.lock().unwrap().insert(9_200_001, tx);
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        CLIENTS.lock().unwrap().insert(9_200_002, tx2);
+        // by name part, the lowest id wins every time (never whichever the map yields first)
+        for _ in 0..3 {
+            tell(9_200_003, "from-9200003", "tellme", "hi");
+            assert!(rx.try_recv().is_ok());
+            assert!(rx2.try_recv().is_err());
+        }
+        // an exact nick beats a name part
+        tell(9_200_003, "from-9200003", "Tellme-9200002", "hi");
+        assert!(rx2.try_recv().is_ok());
+        for c in [9_200_001, 9_200_002] {
+            CLIENTS.lock().unwrap().remove(&c);
+            NICKS.lock().unwrap().remove(&c);
+        }
+    }
 
     #[test]
     fn a_chat_that_connected_first_follows_the_game_login() {
