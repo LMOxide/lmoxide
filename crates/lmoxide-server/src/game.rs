@@ -486,6 +486,12 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 let blob = r.bytes(len, "blob")?;
                 let mut br = Reader::new(blob);
                 let h = iir::Header::read(&mut br)?;
+                // everything below treats the record's identity as the player who did it: a
+                // client may only speak for its own character
+                if !own_record(h.identity, character) {
+                    warn!(character, identity = ?h.identity, iir = h.name().unwrap_or("?"), "client IIR for another identity, dropped");
+                    continue;
+                }
                 let rest = br.remaining();
                 debug!(iir = h.name().unwrap_or("?"), identity = ?h.identity, rest = %crate::conn::hex(rest), "client IIR");
                 match h.name() {
@@ -3950,9 +3956,21 @@ pub fn create_game_object(id: Id32, playfield: Pf, pos: [f32; 3]) -> bytes::Byte
     iir::record("UpdateMessage", id, false, |w| id.write(w.u8(0)).u32(playfield.key()).blob(&object))
 }
 
+/// Whether a client record's identity is the connection's own character.
+fn own_record(identity: Id32, character: u32) -> bool {
+    identity == Id32::new(crate::territory::CHARACTER_TYPE, character)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_records_speak_only_for_their_character() {
+        assert!(own_record(Id32::new(crate::territory::CHARACTER_TYPE, 7), 7));
+        assert!(!own_record(Id32::new(crate::territory::CHARACTER_TYPE, 8), 7));
+        assert!(!own_record(Id32::new(crate::territory::CHARACTER_TYPE + 1, 7), 7));
+    }
 
     #[test]
     fn gm_bits_leave_damage_to_the_server() {

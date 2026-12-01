@@ -347,3 +347,23 @@ impl Drop for Presence {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaving_removes_only_the_one_who_left() {
+        // game.rs drops client records for another identity: a Presence is only ever its own
+        let pf = Pf::main(9_871);
+        let (a, b) = (Id32::new(crate::territory::CHARACTER_TYPE, 987_002), Id32::new(crate::territory::CHARACTER_TYPE, 987_003));
+        let (tx_a, _rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_b, _rx_b) = tokio::sync::mpsc::unbounded_channel();
+        let pa = join(a, pf, Position::default(), Vec::new, tx_a);
+        let pb = join(b, pf, Position::default(), Vec::new, tx_b);
+        drop(pa);
+        let here: Vec<Id32> = members().into_iter().filter(|(_, p)| *p == pf).map(|(id, _)| id).collect();
+        assert_eq!(here, vec![b]);
+        drop(pb);
+    }
+}
