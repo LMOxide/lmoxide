@@ -130,18 +130,37 @@ impl FromStr for Platform {
 
 /// Checks that a manifest path is a plain relative path that stays inside the install dir:
 /// `/`-separated, no empty, `.` or `..` components, no leading `/`, no `\`, `:` (Windows drive
-/// letters, alternate streams) or control characters, and not inside [`STATE_DIR`].
+/// letters, alternate streams) or control characters, and not inside [`STATE_DIR`]. Also no
+/// names that Windows reads as another file: ending in `.` or a space (`.lmoxide.` is
+/// `.lmoxide`), 8.3 short names (`~` and a digit), or devices (`CON`, `NUL`, `COM1`, ... with
+/// any extension).
 pub fn check_path(path: &str) -> Result<()> {
     let bad = || Error::UnsafePath(path.to_string());
     if path.is_empty() || path.len() > 1024 || path.chars().any(|c| c == '\\' || c == ':' || c.is_control()) {
         return Err(bad());
     }
     for (i, part) in path.split('/').enumerate() {
-        if part.is_empty() || part == "." || part == ".." || (i == 0 && part.eq_ignore_ascii_case(STATE_DIR)) {
+        if part.is_empty() || part == "." || part == ".." || (i == 0 && part.eq_ignore_ascii_case(STATE_DIR)) || windows_alias(part) {
             return Err(bad());
         }
     }
     Ok(())
+}
+
+/// Whether Windows would open something other than the file named `part`.
+fn windows_alias(part: &str) -> bool {
+    const DEVICES: &[&str] = &["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    let numbered = |prefix: &str| {
+        let b = stem.as_bytes();
+        b.len() == 4 && b[..3].eq_ignore_ascii_case(prefix.as_bytes()) && b[3].is_ascii_digit()
+    };
+    part.ends_with('.')
+        || part.ends_with(' ')
+        || part.as_bytes().windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+        || DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d))
+        || numbered("COM")
+        || numbered("LPT")
 }
 
 /// Where patchers install by default: `~/Games/LMO` (under `%USERPROFILE%` on Windows).
@@ -179,6 +198,13 @@ mod tests {
         }
         // only the top-level state dir is reserved
         check_path("Data/.lmoxide").unwrap();
+        // names Windows reads as something else
+        for bad in [".lmoxide./server-key", ".lmoxide /x", "a/b.", "a/b ", "LMOXID~1/server-key", "Data/FILE~2.TXT", "CON", "nul.txt", "Data/com1.lua", "lpt9", "aux .x"] {
+            assert!(check_path(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["Data/console.lua", "Data/com.lua", "Data/com10.txt", "Data/a~b.txt", "Data/null", ".lmoxide2/x", "Data/éé.txt"] {
+            check_path(ok).unwrap();
+        }
     }
 
     #[test]
