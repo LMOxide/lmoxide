@@ -201,23 +201,80 @@ pub fn teammates(instance: u32) -> Vec<u32> {
 
 // ------------------------------------------------------------------ friend codes
 
-/// Friend codes ("86U-LGL-HDY-LLF" on live): the character instance, scrambled, in 7 base-32
-/// characters plus a 5-character check, so a code decodes without a lookup table.
+/// Friend codes ("86U-LGL-HDY-LLF" on live): the character instance, permuted with this
+/// server's secret key, in 7 base-32 characters plus a 5-character check, so a code decodes
+/// without a lookup table. Without the key a code can't be computed from a character id (ids
+/// are visible in chat), so a code still means its owner handed it out.
 const CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-const SCRAMBLE: u32 = 0x9e37_79b1;
+/// The `settings` entry holding the key (64 hex digits, made on first use).
+const CODE_KEY_SETTING: &str = "friend-code-key";
 
 fn check(v: u32) -> u32 {
     (v ^ 0x5bd1_e995).wrapping_mul(0x85eb_ca6b).rotate_left(13) & 0x1ff_ffff
 }
 
+/// This server's friend code key, from the database (made and stored on first use).
+fn code_key() -> [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| {
+        let db = crate::state::db();
+        let stored = crate::state::or_log(db.setting(CODE_KEY_SETTING), "friend code key", None).and_then(|hex| parse_key(&hex));
+        stored.unwrap_or_else(|| {
+            let key: [u8; 32] = rand::random();
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            if let Err(e) = db.set_setting(CODE_KEY_SETTING, &hex) {
+                tracing::error!("storing the friend code key: {e}; codes change at the next start");
+            }
+            key
+        })
+    })
+}
+
+fn parse_key(hex: &str) -> Option<[u8; 32]> {
+    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<_>>()?;
+    bytes.try_into().ok()
+}
+
+/// One Feistel round's function: 16 bits of SHA-256(key, round, half).
+fn round(key: &[u8; 32], n: u8, half: u16) -> u16 {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::new().chain_update(key).chain_update([n]).chain_update(half.to_be_bytes()).finalize();
+    u16::from_be_bytes([h[0], h[1]])
+}
+
+/// A keyed permutation of the 32-bit ids (a 4-round Feistel network on 16-bit halves).
+fn permute(key: &[u8; 32], v: u32) -> u32 {
+    let (mut l, mut r) = ((v >> 16) as u16, v as u16);
+    for n in 0..4 {
+        (l, r) = (r, l ^ round(key, n, r));
+    }
+    (u32::from(l) << 16) | u32::from(r)
+}
+
+fn unpermute(key: &[u8; 32], v: u32) -> u32 {
+    let (mut l, mut r) = ((v >> 16) as u16, v as u16);
+    for n in (0..4).rev() {
+        (l, r) = (r ^ round(key, n, l), l);
+    }
+    (u32::from(l) << 16) | u32::from(r)
+}
+
 pub fn friend_code(instance: u32) -> String {
-    let v = (instance ^ 0x2545_f491).wrapping_mul(SCRAMBLE);
+    code_with(&code_key(), instance)
+}
+
+pub fn decode_friend_code(code: &str) -> Option<u32> {
+    decode_with(&code_key(), code)
+}
+
+fn code_with(key: &[u8; 32], instance: u32) -> String {
+    let v = permute(key, instance);
     let bits = (u64::from(v) << 25) | u64::from(check(v));
     let chars: Vec<u8> = (0..12).rev().map(|i| CODE_ALPHABET[((bits >> (5 * i)) & 31) as usize]).collect();
     chars.chunks(3).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-")
 }
 
-pub fn decode_friend_code(code: &str) -> Option<u32> {
+fn decode_with(key: &[u8; 32], code: &str) -> Option<u32> {
     let digits: Vec<u8> = code.bytes().filter(|&b| b != b'-').map(|b| b.to_ascii_uppercase()).collect();
     if digits.len() != 12 {
         return None;
@@ -227,9 +284,7 @@ pub fn decode_friend_code(code: &str) -> Option<u32> {
     if bits >> 57 != 0 || check(v) != (bits & 0x1ff_ffff) as u32 {
         return None;
     }
-    // multiplicative inverse of SCRAMBLE mod 2^32 (Newton's iteration)
-    let inv = (0..5).fold(SCRAMBLE, |x, _| x.wrapping_mul(2u32.wrapping_sub(SCRAMBLE.wrapping_mul(x))));
-    Some(v.wrapping_mul(inv) ^ 0x2545_f491)
+    Some(unpermute(key, v))
 }
 
 // ------------------------------------------------------------------ sessions
@@ -699,13 +754,36 @@ mod tests {
 
     #[test]
     fn friend_codes_round_trip() {
-        for i in [1u32, 3208616, 93819121, 1270314175, 1974518773, 0x7fff_ffff] {
+        crate::state::init_for_tests();
+        for i in [1u32, 3208616, 93819121, 1270314175, 1974518773, 0x7fff_ffff, u32::MAX] {
             let code = friend_code(i);
             assert_eq!(code.len(), 15, "{code}");
             assert_eq!(decode_friend_code(&code), Some(i), "{code}");
             assert_eq!(decode_friend_code(&code.to_lowercase()), Some(i));
         }
         assert_eq!(decode_friend_code("222-222-222-222"), None);
+        // the key is kept in the database
+        assert_eq!(crate::state::db().setting(CODE_KEY_SETTING).unwrap().and_then(|h| parse_key(&h)), Some(code_key()));
+    }
+
+    #[test]
+    fn friend_codes_depend_on_the_key() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut rng_state = 0x1234_5678u32;
+        let mut differ = 0;
+        for _ in 0..1000 {
+            rng_state = rng_state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let id = rng_state;
+            assert_eq!(unpermute(&a, permute(&a, id)), id);
+            assert_eq!(decode_with(&a, &code_with(&a, id)), Some(id));
+            if code_with(&a, id) != code_with(&b, id) {
+                differ += 1;
+            }
+        }
+        assert!(differ > 990);
+        // another server's code (another key) names a different character, if it decodes at all
+        let id = 3_208_616;
+        assert_ne!(decode_with(&b, &code_with(&a, id)), Some(id));
     }
 
     fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<world::Out>) -> Vec<(u32, Bytes)> {
