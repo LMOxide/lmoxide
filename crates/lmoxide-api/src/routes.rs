@@ -1280,15 +1280,32 @@ async fn me(State(state): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Ac
     .await
 }
 
+/// Checks the current password a signed-in account gives to change its password or username,
+/// through the login lockout (`pw:<account>`): a stolen session can't be used to guess it.
+fn current_password_ok(state: &AppState, db: &lmoxide_db::Db, id: u32, password: &str) -> ApiResult<bool> {
+    let key = format!("pw:{id}");
+    if !state.lockout.allowed(&key) {
+        return Err(ApiError::too_many());
+    }
+    let ok = db.verify_password(id, password)?;
+    if ok {
+        state.lockout.succeeded(&key);
+    } else {
+        state.lockout.failed(&key);
+    }
+    Ok(ok)
+}
+
 /// Change the logged-in account's password (ends its sessions). `current_password` may be left
 /// out in a `password_reset` session (from `/v1/auth/code`).
 #[utoipa::path(post, path = "/v1/me/password", tag = "auth", request_body = ChangePassword,
     responses((status = NO_CONTENT), (status = UNAUTHORIZED, body = ErrorBody)))]
 async fn change_own_password(State(state): State<Arc<AppState>>, auth: Auth, Json(c): Json<ChangePassword>) -> ApiResult<StatusCode> {
     let id = auth.account.ok_or_else(|| ApiError::not_found("account (API keys have none)"))?;
+    let st = state.clone();
     blocking(&state, move |db| {
         let ok = match &c.current_password {
-            Some(p) => db.verify_password(id, p)?,
+            Some(p) => current_password_ok(&st, db, id, p)?,
             None => auth.password_reset,
         };
         if !ok {
@@ -1311,10 +1328,11 @@ async fn change_own_password(State(state): State<Arc<AppState>>, auth: Auth, Jso
 async fn change_own_username(State(state): State<Arc<AppState>>, auth: Auth, Json(c): Json<ChangeUsername>) -> ApiResult<Json<Account>> {
     let id = auth.account.ok_or_else(|| ApiError::not_found("account (API keys have none)"))?;
     let (cooldown, admin_level) = (i64::from(state.cfg.username_cooldown_days) * 86400, state.cfg.admin_gm_level);
+    let st = state.clone();
     blocking(&state, move |db| {
         let before = db.account(id)?.ok_or_else(|| ApiError::not_found("account"))?;
         let ok = match &c.current_password {
-            Some(p) => db.verify_password(id, p)?,
+            Some(p) => current_password_ok(&st, db, id, p)?,
             None => auth.password_reset || !before.has_password,
         };
         if !ok {

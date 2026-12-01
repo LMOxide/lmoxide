@@ -144,3 +144,18 @@ async fn admins_rename_characters() {
     let (s, _) = api.call("PATCH", &path, Some(&admin), Some(rename("New Name"))).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn current_password_checks_are_throttled() {
+    let api = Api::new();
+    let (_, session) = api.account("guessed", 0);
+    for n in 0..10 {
+        let body = json!({"current_password": format!("wrong-{n}-pw"), "new_password": "password2"});
+        assert_eq!(api.call("POST", "/v1/me/password", Some(&session), Some(body)).await.0, StatusCode::UNAUTHORIZED);
+    }
+    // the right one too, for the rest of the window, and for the username change as well
+    let body = json!({"current_password": "password1", "new_password": "password2"});
+    assert_eq!(api.call("POST", "/v1/me/password", Some(&session), Some(body)).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let body = json!({"current_password": "password1", "new_username": "renamed"});
+    assert_eq!(api.call("POST", "/v1/me/username", Some(&session), Some(body)).await.0, StatusCode::TOO_MANY_REQUESTS);
+}

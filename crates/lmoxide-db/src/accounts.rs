@@ -196,8 +196,13 @@ impl Db {
     pub fn set_password(&self, id: u32, password: Option<&str>) -> Result<()> {
         let hash = password.map(|p| validate_password(p).and_then(|_| hash_password(p))).transpose()?;
         self.update_account("password_hash = ?2", params![id, hash])?;
-        // a password change ends the account's API sessions
-        self.conn().execute("DELETE FROM api_sessions WHERE account_id = ?1", [id])?;
+        // a password change ends what was let in with the old one: the account's API sessions,
+        // its game login cookies, and the keys that act as it (the Discord bot makes a new one
+        // when its key stops working)
+        let conn = self.conn();
+        conn.execute("DELETE FROM api_sessions WHERE account_id = ?1", [id])?;
+        conn.execute("DELETE FROM game_sessions WHERE account_id = ?1", [id])?;
+        conn.execute("UPDATE api_keys SET revoked = 1 WHERE account_id = ?1 AND revoked = 0", [id])?;
         Ok(())
     }
 

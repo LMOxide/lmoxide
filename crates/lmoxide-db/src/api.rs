@@ -259,4 +259,21 @@ mod tests {
         assert!(db.authenticate_api_key(&s2).unwrap().is_none());
         assert!(db.create_account_key(a.id, "").is_err());
     }
+
+    #[test]
+    fn password_change_ends_cookies_and_account_keys() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.create_account("alice", Some("password1"), 0).unwrap();
+        let b = db.create_account("bob", Some("password1"), 0).unwrap();
+        let cookie = db.create_game_session(a.id, 60).unwrap();
+        let other_cookie = db.create_game_session(b.id, 60).unwrap();
+        let (_, key) = db.create_account_key(a.id, "discord-bot").unwrap();
+        let (_, other_key) = db.create_account_key(b.id, "discord-bot").unwrap();
+        db.set_password(a.id, Some("password2")).unwrap();
+        assert_eq!(db.game_session(cookie).unwrap(), None);
+        assert!(db.authenticate_api_key(&key).unwrap().is_none());
+        // other accounts keep theirs
+        assert_eq!(db.game_session(other_cookie).unwrap(), Some(b.id));
+        assert!(db.authenticate_api_key(&other_key).unwrap().is_some());
+    }
 }
