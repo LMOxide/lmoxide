@@ -263,11 +263,17 @@ manifest already installs `LocalConfig.xml`).
 ## Running the patcher
 
 ```sh
-lmoxide-patcher install --server http://lmo.example.org:8080 --dir ~/Games/LMO   # also: update
-lmoxide-patcher verify  --server http://lmo.example.org:8080 --dir ~/Games/LMO [--full]
-lmoxide-patcher info    --server http://lmo.example.org:8080
-lmoxide-patcher self-update --server http://lmo.example.org:8080
+lmoxide-patcher install --server https://lmo.example.org --dir ~/Games/LMO   # also: update
+lmoxide-patcher verify  --server https://lmo.example.org --dir ~/Games/LMO [--full]
+lmoxide-patcher info    --server https://lmo.example.org
+lmoxide-patcher self-update --server https://lmo.example.org
 ```
+
+A first install trusts the key that signs the first manifest only over https, or over plain
+http to a host on this machine or the local network (loopback, private or link-local addresses,
+a name without dots, `.local`, `.lan`, `.home.arpa`). Over plain http to anything else, anyone
+on the path could hand in their own key, which would also sign patcher updates: pass
+`--trust <key>` with the key the operator publishes (the server logs it at startup).
 
 Options: `--platform windows|linux` (default: this OS), `--dir` (default `~/Games/LMO`),
 `--trust <key>` (pin the manifest key instead of trust-on-first-use), `--jobs N` (parallel
