@@ -37,7 +37,7 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 /// character (the one the account plays) -> lines to send on its chat connection
-static CLIENTS: LazyLock<Mutex<HashMap<u32, mpsc::UnboundedSender<String>>>> =
+static CLIENTS: LazyLock<Mutex<HashMap<u32, mpsc::Sender<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// character -> its IRC nick (`<name>-<PlayerID>`), the address of tells
@@ -55,6 +55,10 @@ pub static BOT_ECHO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// Longest line accepted from a client.
 const MAX_LINE: usize = 8 * 1024;
+/// Lines waiting for one client's connection, at most.
+const MAX_QUEUED_LINES: usize = 1024;
+/// Channels one connection may be in.
+const MAX_JOINED: usize = 32;
 /// How long a connection may take to log in (`PASS`).
 const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -107,7 +111,8 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
     let (rd, mut wr) = sock.into_split();
     let mut lines = FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_LINE));
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    // bounded: lines for a client that stops reading are dropped, not kept
+    let (tx, mut rx) = mpsc::channel::<String>(MAX_QUEUED_LINES);
     // the account logged in, and the character it plays (looked up again for every line: the
     // game login can pick it after the chat connected, `retarget`)
     let mut login = None;
@@ -193,7 +198,7 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
                             relay(a, target, &line);
                             if BOT_ECHO.load(std::sync::atomic::Ordering::Relaxed) {
                                 let echo = format!(":Bot!u@2823.0.0 PRIVMSG {target} :you said: {text}");
-                                let _ = tx.send(echo);
+                                let _ = tx.try_send(echo);
                             }
                         }
                     }
@@ -209,9 +214,10 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
             clients.remove(&a);
             NICKS.lock().unwrap().remove(&a);
             TEAM_CHANNELS.lock().unwrap().remove(&a);
-            for members in CHANNELS.lock().unwrap().values_mut() {
+            CHANNELS.lock().unwrap().retain(|_, members| {
                 members.remove(&a);
-            }
+                !members.is_empty()
+            });
         }
     }
     Ok(())
@@ -221,14 +227,36 @@ async fn join(account: u32, nick: &str, channel: &str, wr: &mut tokio::net::tcp:
     if !channel.starts_with('#') {
         return Ok(());
     }
-    CHANNELS.lock().unwrap().entry(channel.to_ascii_lowercase()).or_default().insert(account);
+    if !add_member(account, channel) {
+        warn!(account, %channel, "chat: JOIN refused, in {MAX_JOINED} channels already");
+        return Ok(());
+    }
     // the client treats a JOIN whose prefix nick is its own as "we joined"
     send(wr, &format!(":{nick}!u@{account}.0.0 JOIN {channel}")).await
 }
 
+/// Puts `account` in `channel`, unless that would make more than [`MAX_JOINED`] channels.
+fn add_member(account: u32, channel: &str) -> bool {
+    let mut channels = CHANNELS.lock().unwrap();
+    let name = channel.to_ascii_lowercase();
+    if channels.get(&name).is_some_and(|m| m.contains(&account)) {
+        return true;
+    }
+    if channels.values().filter(|m| m.contains(&account)).count() >= MAX_JOINED {
+        return false;
+    }
+    channels.entry(name).or_default().insert(account);
+    true
+}
+
 fn part(account: u32, channel: &str) {
-    if let Some(members) = CHANNELS.lock().unwrap().get_mut(&channel.to_ascii_lowercase()) {
+    let mut channels = CHANNELS.lock().unwrap();
+    let name = channel.to_ascii_lowercase();
+    if let Some(members) = channels.get_mut(&name) {
         members.remove(&account);
+        if members.is_empty() {
+            channels.remove(&name);
+        }
     }
 }
 
@@ -271,7 +299,7 @@ pub fn set_team(character: u32, team: Option<u32>) {
     }
     if let Some(tx) = CLIENTS.lock().unwrap().get(&character) {
         for line in lines {
-            let _ = tx.send(line);
+            let _ = tx.try_send(line);
         }
     }
     debug!(character, ?old, ?new, "chat: team channel");
@@ -315,7 +343,7 @@ pub fn rejoin(character: u32) {
     let team = TEAM_CHANNELS.lock().unwrap().get(&character).cloned();
     if let Some(tx) = CLIENTS.lock().unwrap().get(&character) {
         for channel in DEFAULT_CHANNELS.iter().copied().chain(team.as_deref()) {
-            let _ = tx.send(format!(":{nick}!u@{character}.0.0 JOIN {channel}"));
+            let _ = tx.try_send(format!(":{nick}!u@{character}.0.0 JOIN {channel}"));
         }
     }
 }
@@ -331,7 +359,7 @@ fn tell(from: u32, nick: &str, target: &str, text: &str) {
     match found {
         Some((to, to_nick)) => {
             if let Some(tx) = CLIENTS.lock().unwrap().get(&to) {
-                let _ = tx.send(format!(":{nick}!u@{from}.0.0 PRIVMSG {to_nick} :{text}"));
+                let _ = tx.try_send(format!(":{nick}!u@{from}.0.0 PRIVMSG {to_nick} :{text}"));
             }
         }
         None => {
@@ -349,7 +377,7 @@ pub fn system(character: u32, text: &str) {
     let Some(nick) = NICKS.lock().unwrap().get(&character).cloned() else { return };
     let line = format!(":Server!u@{}.0.0 PRIVMSG {nick} :{text}", crate::game::SERVER_INSTANCE);
     if let Some(tx) = CLIENTS.lock().unwrap().get(&character) {
-        let _ = tx.send(line);
+        let _ = tx.try_send(line);
     }
 }
 
@@ -388,7 +416,7 @@ fn relay(from: u32, channel: &str, line: &str) {
     let clients = CLIENTS.lock().unwrap();
     for a in members {
         if let Some(tx) = clients.get(&a) {
-            let _ = tx.send(line.to_string());
+            let _ = tx.try_send(line.to_string());
         }
     }
 }
@@ -404,7 +432,7 @@ pub fn vicinity(account: u32, sender: u32, sender_name: &str, mood: i32, text: &
     let text = text.replace(['\r', '\n'], " ");
     let line = format!(":{name}!u@{sender}.0.0 VICINITYCHAT {name} {mood} :{text}");
     if let Some(tx) = CLIENTS.lock().unwrap().get(&account) {
-        let _ = tx.send(line);
+        let _ = tx.try_send(line);
     }
 }
 
@@ -417,7 +445,7 @@ pub fn broadcast(sender: u32, text: &str) -> u32 {
     let line = format!(":Server!u@{sender}.0.0 PRIVMSG {channel} :{text}");
     let clients = CLIENTS.lock().unwrap();
     for tx in clients.values() {
-        let _ = tx.send(line.clone());
+        let _ = tx.try_send(line.clone());
     }
     clients.len() as u32
 }
@@ -428,10 +456,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn joined_channels_are_capped_and_empty_ones_go() {
+        let me = 9_100_001;
+        for i in 0..MAX_JOINED {
+            assert!(add_member(me, &format!("#cap-test-{i}")));
+        }
+        assert!(add_member(me, "#cap-test-0"), "one already joined");
+        assert!(!add_member(me, "#cap-test-new"));
+        assert!(!CHANNELS.lock().unwrap().contains_key("#cap-test-new"));
+        part(me, "#CAP-TEST-0");
+        assert!(!CHANNELS.lock().unwrap().contains_key("#cap-test-0"));
+        assert!(add_member(me, "#cap-test-new"));
+        for i in 1..MAX_JOINED {
+            part(me, &format!("#cap-test-{i}"));
+        }
+        part(me, "#cap-test-new");
+    }
+
+    #[test]
+    fn a_client_that_doesnt_read_gets_no_more_than_its_queue() {
+        let (tx, _rx) = mpsc::channel::<String>(MAX_QUEUED_LINES);
+        let sent = (0..MAX_QUEUED_LINES + 10).filter(|i| tx.try_send(i.to_string()).is_ok()).count();
+        assert_eq!(sent, MAX_QUEUED_LINES);
+    }
+
+    #[test]
     fn a_chat_that_connected_first_follows_the_game_login() {
         // after a server restart the chat connected as the account (9_000_001), then the game
         // logged in its character 9_000_002: the rejoin at CharInPlay reaches its connection
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(MAX_QUEUED_LINES);
         CLIENTS.lock().unwrap().insert(9_000_001, tx);
         NICKS.lock().unwrap().insert(9_000_001, "host-0".into());
         CHANNELS.lock().unwrap().entry("#chatgroup_general_d1_1".into()).or_default().insert(9_000_001);

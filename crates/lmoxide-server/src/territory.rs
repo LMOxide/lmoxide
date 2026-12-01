@@ -94,7 +94,9 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
             (Some(Endpoint::PlayerAgent), agent::CLIENT_REPLY_KEEP_COOKIE) => {}
             (Some(Endpoint::PlayerAgent), agent::CREATE_CHARACTER_WITH_DATA) => {
                 let dim = r.u32()?;
+                // (the count is the client's: at most what the creation screen sends)
                 let n = r.container_len()?;
+                anyhow::ensure!(n <= MAX_CREATION_DATA, "CreateCharacterWithData with {n} entries");
                 let mut data = Vec::with_capacity(n);
                 for _ in 0..n {
                     data.push((r.string()?, r.string()?));
@@ -327,6 +329,9 @@ fn dimension_list() -> bytes::Bytes {
 
 /// `ID32` type of characters (the client's character-list code uses 50000).
 pub const CHARACTER_TYPE: u32 = 50000;
+
+/// Most key/value pairs accepted in `CreateCharacterWithData`.
+const MAX_CREATION_DATA: usize = 256;
 
 /// `LoginConnectReady(gameServerAddress, nCookie, cClientCharacterID, PlayfieldProxy)`
 /// (decoder 0x7bf400): string, u32, ID32, embedded `PlayfieldProxyData` protobuf.
