@@ -36,7 +36,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>, mode: crate::instance::Mod
             (Some(Endpoint::UniverseAgent), agent::INITIATE_AUTHENTICATION) => {
                 username = r.string()?;
                 let game_id = r.u32()?;
-                info!(%username, game_id, "InitiateAuthentication");
+                info!(username = crate::conn::text_head(&username), len = username.len(), game_id, "InitiateAuthentication");
                 challenge = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
                 let args = Writer::new().string(&challenge).finish();
                 conn.send(Endpoint::UniverseInterface, interface::CHALLENGE, args).await?;
@@ -50,7 +50,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>, mode: crate::instance::Mod
                     // the world editor's mode is for editors only
                     let needed = if mode.rules().editor { cfg.world_editor_gm_level } else { cfg.play_gm_level };
                     if gm_level.max(cfg.default_gm_level) < needed {
-                        warn!(%username, mode = mode.id(), "login refused: this game mode needs GM level {needed}");
+                        warn!(username = crate::conn::text_head(&username), mode = mode.id(), "login refused: this game mode needs GM level {needed}");
                         return Err(LoginStatus::AuthFailure);
                     }
                     Ok((account, gm_level))
@@ -75,7 +75,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>, mode: crate::instance::Mod
                         conn.authenticated = true;
                     }
                     Err(status) => {
-                        warn!(%username, ?status, "login refused");
+                        warn!(username = crate::conn::text_head(&username), ?status, "login refused");
                         let args = Id32::new(0, 0).write(Writer::new().i32(0)).string("").u32(0).u32(status as u32).finish();
                         conn.send(Endpoint::UniverseInterface, interface::ACK_AUTHENTICATE, args).await?;
                     }
@@ -87,7 +87,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>, mode: crate::instance::Mod
                 conn.send(Endpoint::UniverseInterface, interface::ACK_SUBSCRIPTION_MERGE, args).await?;
             }
             (Some(Endpoint::UniverseAgent), agent::CLIENT_DISCONNECTED) => {}
-            _ => warn!(args = %crate::conn::hex(&rpc.args), "unhandled"),
+            _ => warn!(len = rpc.args.len(), args = %crate::conn::hex_head(&rpc.args), "unhandled"),
         }
     }
     Ok(())

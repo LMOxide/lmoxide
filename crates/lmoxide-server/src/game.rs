@@ -1201,7 +1201,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                         // answered with one record per quest cooling down
                         send_records(&mut conn, character, crate::quests::cooldowns(&me, character)).await?;
                     }
-                    _ => info!(iir = h.name().unwrap_or("?"), identity = ?h.identity, rest = %crate::conn::hex(rest), "client IIR"),
+                    _ => info!(iir = h.name().unwrap_or("?"), identity = ?h.identity, len = rest.len(), rest = %crate::conn::hex_head(rest), "client IIR"),
                 }
             }
             (Some(Endpoint::ClientToGameserverRPC), agent::REQUEST_RESURRECTION_SPOTS) => {
@@ -2321,7 +2321,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 game_char_agent::COMMAND_QUEUE_SIZE_CHANGED | game_char_agent::SET_HIDE_INSPECT_OPTION | game_char_agent::REQUEST_GEAR_BUILD_LOAD,
             )
             | (Some(Endpoint::CSPlayerAgent), cs_player_agent::CLIENT_REQUEST_GUILD_INFO | cs_player_agent::GUILD_REQUEST_MEMBER_LIST) => {}
-            _ => warn!(args = %crate::conn::hex(&rpc.args), "unhandled"),
+            _ => warn!(len = rpc.args.len(), args = %crate::conn::hex_head(&rpc.args), "unhandled"),
         }
     }
     if character != 0 {
