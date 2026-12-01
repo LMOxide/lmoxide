@@ -1166,31 +1166,55 @@ async fn login(
     headers: HeaderMap,
     Json(c): Json<Login>,
 ) -> ApiResult<Json<Session>> {
-    let ip_key = format!("ip:{}", client_ip(&state, &headers, peer));
-    let user_key = format!("user:{}", c.username.to_ascii_lowercase());
-    if !state.lockout.allowed(&ip_key) || !state.lockout.allowed(&user_key) {
+    // as the game's login (lmoxide-server universe.rs): the address; the address with the
+    // account; the account from everywhere, with a much higher ceiling so that others can't
+    // lock a player out
+    let ip = client_ip(&state, &headers, peer);
+    let name = c.username.to_ascii_lowercase();
+    let (ip_key, pair_key, user_key) = (format!("ip:{ip}"), format!("user:{ip}:{name}"), format!("user:{name}"));
+    if !state.lockout.allowed(&ip_key) {
         return Err(ApiError::too_many());
+    }
+    let bad_credentials = || ApiError::new(StatusCode::UNAUTHORIZED, "bad_credentials", "wrong username or password");
+    // a name no account can have: the address only (and no lockout entry per name sent)
+    if lmoxide_db::validate_username(&c.username).is_err() {
+        state.lockout.failed(&ip_key);
+        return Err(bad_credentials());
+    }
+    if !state.lockout.allowed(&pair_key) || !state.lockout.allowed_n(&user_key, crate::auth::MAX_ACCOUNT_FAILURES) {
+        return Err(ApiError::too_many());
+    }
+    enum Failed {
+        NoAccount,
+        WrongPassword,
     }
     let st = state.clone();
     let ttl = session_ttl(&state, c.remember);
     let result = blocking(&state, move |db| {
-        let Some(a) = db.account_by_name(&c.username)? else { return Ok(None) };
+        let Some(a) = db.account_by_name(&c.username)? else { return Ok(Err(Failed::NoAccount)) };
         if !db.verify_password(a.id, &c.password)? || a.active_ban().is_some() {
-            return Ok(None);
+            return Ok(Err(Failed::WrongPassword));
         }
         db.audit(&format!("account:{}", a.username), "api-login", None, c.remember.then_some("remember"))?;
-        Ok(Some(new_session(&st, db, a, ttl, false)?))
+        Ok(Ok(new_session(&st, db, a, ttl, false)?))
     })
     .await?;
     match result {
-        Some(s) => {
-            state.lockout.succeeded(&user_key);
+        Ok(s) => {
+            // this address's failures for the account are forgiven; the address's own count
+            // and the account's overall count expire on their own
+            state.lockout.succeeded(&pair_key);
             Ok(Json(s))
         }
-        None => {
+        Err(Failed::NoAccount) => {
             state.lockout.failed(&ip_key);
+            Err(bad_credentials())
+        }
+        Err(Failed::WrongPassword) => {
+            state.lockout.failed(&ip_key);
+            state.lockout.failed(&pair_key);
             state.lockout.failed(&user_key);
-            Err(ApiError::new(StatusCode::UNAUTHORIZED, "bad_credentials", "wrong username or password"))
+            Err(bad_credentials())
         }
     }
 }

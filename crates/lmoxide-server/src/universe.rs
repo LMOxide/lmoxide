@@ -93,18 +93,67 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>, mode: crate::instance::Mod
     Ok(())
 }
 
+/// The lockout keys of a login attempt from `ip` as `username`: the address, the address with
+/// the account, and the account from everywhere.
+struct LoginKeys {
+    ip: String,
+    pair: String,
+    user: String,
+}
+
+impl LoginKeys {
+    fn new(ip: std::net::IpAddr, username: &str) -> Self {
+        let name = username.to_ascii_lowercase();
+        LoginKeys { ip: format!("ip:{ip}"), pair: format!("user:{ip}:{name}"), user: format!("user:{name}") }
+    }
+
+    /// Whether this attempt may go on: the address and the pair under the usual limit, the
+    /// account under its much higher one, so others can't lock a player out.
+    fn allowed(&self) -> bool {
+        security::allowed(&self.ip) && security::allowed(&self.pair) && security::allowed_n(&self.user, security::MAX_ACCOUNT_FAILURES)
+    }
+
+    /// A failure that says nothing about the account's password (an answer that doesn't
+    /// decrypt or match, an unknown account): the address only.
+    fn failed(&self) {
+        security::failed(&self.ip);
+    }
+
+    /// A wrong password for a real account: also the account, from this address and overall.
+    fn wrong_password(&self) {
+        security::failed(&self.ip);
+        security::failed(&self.pair);
+        security::failed(&self.user);
+    }
+
+    /// A good password: this address's failures for the account are forgiven. The address's
+    /// own count and the account's overall count expire on their own, so logging in to an
+    /// account of one's own doesn't reset guessing at others.
+    fn succeeded(&self) {
+        security::succeeded(&self.pair);
+    }
+}
+
 /// Checks a login; the account id and GM level, or why it was refused.
 fn authenticate(cfg: &Config, conn: &Conn, username: &str, challenge: &str, answer: &str) -> Result<(u32, u32), LoginStatus> {
-    let ip_key = format!("ip:{}", conn.peer.ip());
-    let user_key = format!("user:{}", username.to_ascii_lowercase());
-    if !security::allowed(&ip_key) || !security::allowed(&user_key) {
+    let keys = LoginKeys::new(conn.peer.ip(), username);
+    if !security::allowed(&keys.ip) {
+        warn!("too many failed logins from this address, try again later");
+        return Err(LoginStatus::AuthFailure);
+    }
+    // a name no account can have: the address only (and no lockout entry per name sent)
+    if lmoxide_db::validate_username(username).is_err() {
+        warn!(len = username.len(), "login failed: not a valid username");
+        keys.failed();
+        return Err(LoginStatus::AuthFailure);
+    }
+    if !keys.allowed() {
         warn!(%username, "too many failed logins, try again later");
         return Err(LoginStatus::AuthFailure);
     }
     let fail = |why: &str| {
         warn!(%username, "login failed: {why}");
-        security::failed(&ip_key);
-        security::failed(&user_key);
+        keys.failed();
         LoginStatus::AuthFailure
     };
     let decrypted = match state::login_key().decrypt_answer(answer) {
@@ -127,7 +176,9 @@ fn authenticate(cfg: &Config, conn: &Conn, username: &str, challenge: &str, answ
     let account = match db.account_by_name(username).map_err(internal)? {
         Some(a) if a.has_password => {
             if !db.verify_password(a.id, &password).map_err(internal)? {
-                return Err(fail("wrong password"));
+                keys.wrong_password();
+                warn!(%username, "login failed: wrong password");
+                return Err(LoginStatus::AuthFailure);
             }
             a
         }
@@ -146,8 +197,7 @@ fn authenticate(cfg: &Config, conn: &Conn, username: &str, challenge: &str, answ
         }
         None => return Err(fail("no such account")),
     };
-    security::succeeded(&user_key);
-    security::succeeded(&ip_key);
+    keys.succeeded();
     if let Some(ban) = account.active_ban() {
         warn!(%username, ?ban, "banned account");
         return Err(LoginStatus::Banned);
@@ -158,4 +208,50 @@ fn authenticate(cfg: &Config, conn: &Conn, username: &str, challenge: &str, answ
     }
     db.record_login(account.id, &conn.peer.ip().to_string()).map_err(internal)?;
     Ok((account.id, gm_level))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn junk_answers_count_against_the_address_only() {
+        let a = LoginKeys::new(ip("198.51.100.30"), "lockout-junk");
+        for _ in 0..20 {
+            a.failed();
+        }
+        assert!(!a.allowed());
+        // the account still logs in from elsewhere
+        assert!(LoginKeys::new(ip("198.51.100.31"), "lockout-junk").allowed());
+    }
+
+    #[test]
+    fn wrong_passwords_lock_the_pair_then_the_account() {
+        let a = LoginKeys::new(ip("198.51.100.40"), "Lockout-Pw");
+        for _ in 0..10 {
+            a.wrong_password();
+        }
+        assert!(!security::allowed(&a.pair));
+        assert!(LoginKeys::new(ip("198.51.100.41"), "lockout-pw").allowed());
+        // from many addresses: the account's own ceiling
+        for n in 0..security::MAX_ACCOUNT_FAILURES as u8 {
+            LoginKeys::new(std::net::IpAddr::from([203, 0, 113, n]), "lockout-pw").wrong_password();
+        }
+        assert!(!LoginKeys::new(ip("198.51.100.42"), "lockout-pw").allowed());
+    }
+
+    #[test]
+    fn a_login_doesnt_forgive_the_address() {
+        let k = LoginKeys::new(ip("198.51.100.50"), "lockout-own");
+        for _ in 0..9 {
+            k.failed();
+        }
+        k.succeeded();
+        k.failed();
+        assert!(!security::allowed(&k.ip));
+    }
 }
