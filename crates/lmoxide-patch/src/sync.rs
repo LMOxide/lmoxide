@@ -210,6 +210,13 @@ pub fn load_manifest(dir: &Path) -> Result<Option<Manifest>> {
     signed.verify(&key).map(Some)
 }
 
+/// Whether `m` is older than the manifest installed in `dir` (its `generated_at`): an old,
+/// validly signed manifest replayed by someone on the network path would roll the install back
+/// (an old login key, old files). `false` without a readable installed manifest.
+pub fn older_than_installed(dir: &Path, m: &Manifest) -> bool {
+    load_manifest(dir).ok().flatten().is_some_and(|installed| m.generated_at < installed.generated_at)
+}
+
 #[cfg(unix)]
 fn is_executable(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -621,6 +628,20 @@ mod tests {
         let other = SignedManifest::sign(&manifest(&[], &[]), &crate::manifest::generate_signing_key()).unwrap();
         save_manifest(dir.path(), &other).unwrap();
         assert!(load_manifest(dir.path()).is_err());
+    }
+
+    #[test]
+    fn older_manifests_are_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::manifest::generate_signing_key();
+        let at = |t: u64| Manifest { generated_at: t, ..manifest(&[("a", b"a", false)], &[]) };
+        assert!(!older_than_installed(dir.path(), &at(1)), "nothing installed");
+        let signed = SignedManifest::sign(&at(100), &key).unwrap();
+        crate::client::Trust::FirstUse.verify(dir.path(), &signed, at(100).platform).unwrap();
+        save_manifest(dir.path(), &signed).unwrap();
+        assert!(older_than_installed(dir.path(), &at(99)));
+        assert!(!older_than_installed(dir.path(), &at(100)));
+        assert!(!older_than_installed(dir.path(), &at(101)));
     }
 
     #[cfg(unix)]

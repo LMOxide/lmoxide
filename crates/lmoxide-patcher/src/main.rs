@@ -93,6 +93,10 @@ struct SyncArgs {
     /// `info`); default: the one installed last, else the server's default.
     #[arg(long)]
     mode: Option<String>,
+    /// Accept a manifest older than the installed one (normally refused: an old signed manifest
+    /// replayed on the way would roll the install back).
+    #[arg(long)]
+    allow_downgrade: bool,
 }
 
 impl SyncArgs {
@@ -286,6 +290,12 @@ async fn fetch(args: &SyncArgs, dir: &Path) -> anyhow::Result<(Client, SignedMan
     };
     if first_use {
         eprintln!("trusting server key {} (stored in {})", signed.key, lmoxide_patch::client::trusted_key_path(dir).display());
+    }
+    if !args.allow_downgrade && sync::older_than_installed(dir, &manifest) {
+        anyhow::bail!(
+            "the server's manifest is older than the installed one; if the server really went back to an older \
+             build, re-run with --allow-downgrade"
+        );
     }
     if manifest.login_public_key.is_none() {
         eprintln!("warning: the server has no login key; the client is not patched for its login");
