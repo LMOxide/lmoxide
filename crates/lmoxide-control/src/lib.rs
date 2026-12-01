@@ -302,6 +302,10 @@ pub enum Error {
     Status { status: u16, body: String },
     #[error("bad answer from the game server: {0}")]
     Decode(#[source] reqwest::Error),
+    /// A pass-through path that would leave its area (`.` or `..` segments, percent-encoded
+    /// ones too, or backslashes): refused before anything is sent.
+    #[error("path not allowed: {0}")]
+    BadPath(String),
 }
 
 /// Client for the control interface.
@@ -399,7 +403,8 @@ impl Client {
 
     async fn forward(&self, area: &str, method: &str, path_and_query: &str, actor: &str, body: Vec<u8>) -> Result<(u16, Option<String>, Vec<u8>), Error> {
         let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        let mut req = self.http.request(method, format!("{}/v1/{area}/{}", self.base, path_and_query.trim_start_matches('/')));
+        let url = forward_url(&self.base, area, path_and_query).ok_or_else(|| Error::BadPath(path_and_query.to_string()))?;
+        let mut req = self.http.request(method, url);
         req = req.bearer_auth(&self.token).header("x-lmoxide-actor", actor);
         if !body.is_empty() {
             req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(body);
@@ -412,7 +417,64 @@ impl Client {
     }
 }
 
+/// The URL of a pass-through request: `path_and_query` under `{base}/v1/{area}/`, or `None` if
+/// it would end up anywhere else. URL parsing resolves `.` and `..` segments, percent-encoded
+/// ones (`%2e%2e`) included, and the request carries the control token, so a path that climbs
+/// out of `area` would reach every other control route.
+fn forward_url(base: &str, area: &str, path_and_query: &str) -> Option<reqwest::Url> {
+    let path = path_and_query.split('?').next().unwrap_or("").to_ascii_lowercase();
+    if path.contains('\\') || path.contains("%5c") {
+        return None;
+    }
+    // an encoded slash stays inside its segment; still refuse what would be a dot segment if
+    // anything decoded it
+    let decoded = path.replace("%2e", ".").replace("%2f", "/");
+    if decoded.split('/').any(|seg| seg == "." || seg == "..") {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!("{base}/v1/{area}/{}", path_and_query.trim_start_matches('/'))).ok()?;
+    url.path().starts_with(&format!("/v1/{area}/")).then_some(url)
+}
+
 /// Compares two secrets in constant time (for the server side of the bearer check).
 pub fn token_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "http://127.0.0.1:7300";
+
+    #[test]
+    fn forward_url_stays_in_its_area() {
+        for path in [
+            "%2e%2e/players/1/command",
+            "%2E%2E/players/1/command",
+            ".%2E/x",
+            "%2e./x",
+            "../maintenance",
+            "./records",
+            "a/%2e%2e/%2e%2e/maintenance",
+            "..%2fplayers",
+            "a%2f..%2f..%2fbroadcast",
+            "a\\..\\b",
+            "a%5c..%5cb",
+            "records/%2e%2e?x=1",
+        ] {
+            assert!(forward_url(BASE, "editor", path).is_none(), "{path} was let through");
+        }
+    }
+
+    #[test]
+    fn forward_url_keeps_ids_and_queries() {
+        let url = forward_url(BASE, "editor", "records/spawn%2F4200%2F1").unwrap();
+        assert_eq!(url.as_str(), "http://127.0.0.1:7300/v1/editor/records/spawn%2F4200%2F1");
+        let url = forward_url(BASE, "editor", "/records?x=1&id=a%2Fb").unwrap();
+        assert_eq!((url.path(), url.query()), ("/v1/editor/records", Some("x=1&id=a%2Fb")));
+        // dots inside a name are fine
+        assert!(forward_url(BASE, "survey", "object?id=a..b").is_some());
+        assert!(forward_url(BASE, "content", "branches/ed/v1.2").is_some());
+    }
 }
