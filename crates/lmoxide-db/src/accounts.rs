@@ -76,6 +76,16 @@ pub fn validate_password(password: &str) -> Result<()> {
     }
 }
 
+/// Spends the time of a password check without an account: a login for an unknown account (or
+/// one without a password) takes as long as a wrong password, so timing doesn't tell which
+/// usernames exist.
+pub fn burn_password_check(password: &str) {
+    static DUMMY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hash_password("lmoxide-dummy-password").unwrap_or_default());
+    if let Ok(h) = PasswordHash::new(&DUMMY) {
+        let _ = Argon2::default().verify_password(password.as_bytes(), &h);
+    }
+}
+
 fn hash_password(password: &str) -> Result<String> {
     let salt = SaltString::encode_b64(&rand::random::<[u8; 16]>()).map_err(|_| Error::Hash)?;
     Ok(Argon2::default().hash_password(password.as_bytes(), &salt).map_err(|_| Error::Hash)?.to_string())
@@ -251,6 +261,22 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burning_a_check_takes_as_long_as_a_real_one() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.create_account("timed", Some("password1"), 0).unwrap();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            f();
+            t.elapsed()
+        };
+        burn_password_check("warm-up-pw");
+        let real = time(&|| assert!(!db.verify_password(a.id, "wrong-password").unwrap()));
+        let burnt = time(&|| burn_password_check("wrong-password"));
+        // the same Argon2 work, not a quick return (generous: the machine may be busy)
+        assert!(burnt * 10 > real, "real {real:?}, burnt {burnt:?}");
+    }
 
     #[test]
     fn imported_logins() {
