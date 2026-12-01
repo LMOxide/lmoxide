@@ -33,6 +33,8 @@ pub struct App {
     pub cfg: Arc<Config>,
     pub signing: SigningKey,
     pub upstream: Option<Upstream>,
+    /// `--exclude`: client files the manifests leave out are not served by `/patch/` either.
+    pub exclude: globset::GlobSet,
     stock: RwLock<Arc<StockState>>,
     catalog: RwLock<Arc<Catalog>>,
 }
@@ -76,7 +78,9 @@ pub struct Prepared {
 impl App {
     pub fn new(cfg: Arc<Config>, signing: SigningKey, upstream: Option<Upstream>) -> Self {
         let stock = Arc::new(stock::empty(&cfg));
-        Self { cfg, signing, upstream, stock: RwLock::new(stock), catalog: RwLock::default() }
+        // (a bad pattern fails the start in prepare; serve nothing excluded meanwhile)
+        let exclude = install::build_globset(&cfg.exclude).unwrap_or_default();
+        Self { cfg, signing, upstream, exclude, stock: RwLock::new(stock), catalog: RwLock::default() }
     }
 
     pub fn stock(&self) -> Arc<StockState> {
