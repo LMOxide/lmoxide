@@ -396,7 +396,8 @@ pub async fn login_page(RawQuery(q): RawQuery) -> Response {
 /// rejected. Nothing is filtered here.
 pub async fn chat_filter(Query(q): Query<HashMap<String, String>>) -> Response {
     let text = q.get("chat_message").cloned().unwrap_or_default();
-    info!(from = q.get("from_char").map(String::as_str).unwrap_or(""), %text, "chat filter");
+    // every chat line passes here, tells included: not its text, and only at debug
+    debug!(from = q.get("from_char").map(String::as_str).unwrap_or(""), len = text.len(), "chat filter");
     let text = text.replace(['"', '\\'], "'");
     let body = format!(r#"{{"result":"0","filtered":"{text}","hash":"x"}}"#);
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
