@@ -476,5 +476,9 @@ mod tests {
         // dots inside a name are fine
         assert!(forward_url(BASE, "survey", "object?id=a..b").is_some());
         assert!(forward_url(BASE, "content", "branches/ed/v1.2").is_some());
+        assert!(forward_url(BASE, "content", "files/a..b/.hidden").is_some());
+        // dot segments in the query are only text
+        let url = forward_url(BASE, "survey", "object?note=../x").unwrap();
+        assert_eq!((url.path(), url.query()), ("/v1/survey/object", Some("note=../x")));
     }
 }
