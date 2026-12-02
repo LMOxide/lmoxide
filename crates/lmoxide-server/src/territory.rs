@@ -152,7 +152,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 conn.send_as(Some(account), Endpoint::PlayerInterface, interface::SET_DIMENSION_LIST, dimension_list())
                     .await?;
             }
-            _ => warn!(args = %crate::conn::hex(&rpc.args), "unhandled"),
+            _ => warn!(len = rpc.args.len(), args = %crate::conn::hex_head(&rpc.args), "unhandled"),
         }
     }
     Ok(())
