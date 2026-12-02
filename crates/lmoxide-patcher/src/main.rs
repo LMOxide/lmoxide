@@ -261,16 +261,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 async fn fetch(args: &SyncArgs, dir: &Path) -> anyhow::Result<(Client, SignedManifest, Manifest)> {
     let client = Client::new(&args.server)?;
     let trust = args.trust()?;
-    if matches!(trust, Trust::FirstUse)
-        && lmoxide_patch::client::stored_key(dir)?.is_none()
-        && !lmoxide_patch::client::first_use_allowed(client.base_url())
-    {
-        anyhow::bail!(
-            "{} is plain http to a public host: a key first seen there can't be trusted.\n\
-             Use https://, or pass --trust <key> with the key the server's operator publishes",
-            client.base_url()
-        );
-    }
+    trust.check_first_use(dir, client.base_url())?;
     let mut waited = false;
     let signed = loop {
         match client.signed_manifest(args.platform).await {

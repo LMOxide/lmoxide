@@ -175,6 +175,18 @@ pub fn stored_key(install_dir: &Path) -> Result<Option<VerifyingKey>> {
 }
 
 impl Trust {
+    /// Refuses [`Trust::FirstUse`] for a fresh install (no stored key) where [`first_use_allowed`]
+    /// says no. Installs that already have a key, and explicit keys, are unaffected.
+    pub fn check_first_use(&self, install_dir: &Path, base_url: &str) -> Result<()> {
+        if matches!(self, Trust::FirstUse) && stored_key(install_dir)?.is_none() && !first_use_allowed(base_url) {
+            return Err(Error::Other(format!(
+                "{base_url} is plain http to a public host: a key first seen there can't be trusted.\n\
+                 Use https://, or pass --trust <key> with the key the server's operator publishes"
+            )));
+        }
+        Ok(())
+    }
+
     /// Verifies `signed` for `platform` and returns the manifest. On success the trusted key
     /// is stored in `install_dir`; [`Trust::FirstUse`] fails with [`Error::KeyMismatch`] if the
     /// server's key changed since (re-run with an explicit key to accept a new one).
@@ -247,6 +259,24 @@ mod tests {
             assert!(!first_use_allowed(bad), "{bad}");
         }
         assert!(!first_use_allowed(Client::new("lmo.example:8080").unwrap().base_url()));
+    }
+
+    /// A fresh install over public http needs an explicit key; https, local servers, installs that
+    /// already trust a key and `--trust` go ahead as before.
+    #[test]
+    fn first_use_refused_only_for_fresh_installs_over_public_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = generate_signing_key();
+        let public = Client::new("lmo.example:8080").unwrap();
+        let err = Trust::FirstUse.check_first_use(dir.path(), public.base_url()).unwrap_err().to_string();
+        assert!(err.contains("--trust") && err.contains("http://lmo.example:8080"), "{err}");
+        Trust::Key(key.verifying_key()).check_first_use(dir.path(), public.base_url()).unwrap();
+        Trust::FirstUse.check_first_use(dir.path(), "https://lmo.example").unwrap();
+        Trust::FirstUse.check_first_use(dir.path(), Client::new("192.168.1.10:8080").unwrap().base_url()).unwrap();
+        // an install that already trusts a key keeps updating over http (the key is checked)
+        Trust::Key(key.verifying_key()).verify(dir.path(), &signed(&key), Platform::Linux).unwrap();
+        Trust::FirstUse.check_first_use(dir.path(), public.base_url()).unwrap();
+        Trust::FirstUse.verify(dir.path(), &signed(&key), Platform::Linux).unwrap();
     }
 
     #[test]
