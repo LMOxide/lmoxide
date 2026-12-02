@@ -473,6 +473,30 @@ mod tests {
         part(me, "#cap-test-new");
     }
 
+    /// Channels work as before for clients that read: lines reach the other members, and a
+    /// channel stays while anyone is left in it.
+    #[test]
+    fn channel_lines_still_reach_members() {
+        let (a, b) = (9_100_101, 9_100_102);
+        let (ta, mut ra) = mpsc::channel(MAX_QUEUED_LINES);
+        let (tb, mut rb) = mpsc::channel(MAX_QUEUED_LINES);
+        CLIENTS.lock().unwrap().insert(a, ta);
+        CLIENTS.lock().unwrap().insert(b, tb);
+        assert!(add_member(a, "#Relay-Test") && add_member(b, "#relay-test"));
+        for i in 0..MAX_QUEUED_LINES {
+            relay(a, "#relay-test", &format!("line {i}"));
+        }
+        assert_eq!(rb.try_recv().unwrap(), "line 0");
+        assert!(ra.try_recv().is_err(), "not echoed to the sender");
+        part(a, "#relay-test");
+        assert!(CHANNELS.lock().unwrap().contains_key("#relay-test"), "b is still in it");
+        part(b, "#relay-test");
+        assert!(!CHANNELS.lock().unwrap().contains_key("#relay-test"));
+        for c in [a, b] {
+            CLIENTS.lock().unwrap().remove(&c);
+        }
+    }
+
     #[test]
     fn a_client_that_doesnt_read_gets_no_more_than_its_queue() {
         let (tx, _rx) = mpsc::channel::<String>(MAX_QUEUED_LINES);
