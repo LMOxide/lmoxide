@@ -238,9 +238,10 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The account whose cookie a `PASS` presents, from the address its game login came from.
-/// Refused cookies count as failures of the address (as on the territory and game ports), so
-/// cookies can't be guessed here faster than there.
+/// The account whose cookie a `PASS` presents, from the address its game login came from or
+/// the one the territory or game port last accepted the cookie from (a reconnect after the
+/// player's address changed). Refused cookies count as failures of the address (as on the
+/// territory and game ports), so cookies can't be guessed here faster than there.
 fn chat_login(cookie: u32, peer: std::net::IpAddr) -> Option<u32> {
     let ip_key = format!("ip:{peer}");
     if !crate::security::allowed(&ip_key) {
@@ -249,9 +250,12 @@ fn chat_login(cookie: u32, peer: std::net::IpAddr) -> Option<u32> {
     }
     let db = crate::state::db();
     let account = crate::state::or_log(db.game_session(cookie), "session", None);
-    // the cookie goes to the address that logged in (universe.rs records it)
+    // the cookie goes to the address that logged in (universe.rs records it), or to where the
+    // client took it to the territory or game server since
     let login_ip = account.and_then(|a| crate::state::or_log(db.account(a), "account", None)).and_then(|a| a.last_login_ip);
-    let account = account.filter(|_| same_client(login_ip.as_deref(), peer));
+    let account = account.filter(|&a| {
+        same_client(login_ip.as_deref(), peer) || crate::sessions::cookie_accepted_from(a, cookie).is_some_and(|ip| same_network(ip, peer))
+    });
     if account.is_none() {
         crate::security::failed(&ip_key);
     }
@@ -259,13 +263,18 @@ fn chat_login(cookie: u32, peer: std::net::IpAddr) -> Option<u32> {
 }
 
 /// Whether `peer` is the address a game login came from (`login_ip`; any if none is recorded).
-/// IPv6 addresses match within their /64, where privacy addresses change.
 fn same_client(login_ip: Option<&str>, peer: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    let Some(login) = login_ip.and_then(|ip| ip.parse::<IpAddr>().ok()) else {
+    let Some(login) = login_ip.and_then(|ip| ip.parse::<std::net::IpAddr>().ok()) else {
         return login_ip.is_none();
     };
-    match (login.to_canonical(), peer.to_canonical()) {
+    same_network(login, peer)
+}
+
+/// Whether `a` and `b` are the same client's address: equal, or for IPv6 in the same /64, where
+/// privacy addresses change.
+fn same_network(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match (a.to_canonical(), b.to_canonical()) {
         (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
         (a, b) => a == b,
     }
@@ -572,6 +581,42 @@ mod tests {
         let c = db.create_account("chat-cookie-noip", Some("password1"), 0).unwrap();
         let cookie = db.create_game_session(c.id, 60).unwrap();
         assert_eq!(chat_login(cookie, "198.51.100.31".parse().unwrap()), Some(c.id));
+    }
+
+    /// A player whose address changed reconnects without restarting the client: once the
+    /// territory (LoginFromCrash) or game port accepts the cookie from the new address, chat
+    /// takes it from there too. Only that cookie, only from that address.
+    #[test]
+    fn chat_follows_a_reconnect_from_a_new_address() {
+        crate::state::init_for_tests();
+        let db = crate::state::db();
+        let a = db.create_account("chat-cookie-moved", Some("password1"), 0).unwrap();
+        db.record_login(a.id, "198.51.100.60").unwrap();
+        let cookie = db.create_game_session(a.id, 60).unwrap();
+        let (home, moved, stranger): (std::net::IpAddr, std::net::IpAddr, std::net::IpAddr) =
+            ("198.51.100.60".parse().unwrap(), "203.0.113.60".parse().unwrap(), "203.0.113.61".parse().unwrap());
+        // before the reconnect: refused from the new address
+        assert_eq!(chat_login(cookie, moved), None);
+        // the territory accepted it from there (LoginFromCrash)
+        crate::sessions::cookie_accepted(a.id, cookie, moved);
+        assert_eq!(chat_login(cookie, moved), Some(a.id));
+        // the login address still works, another address doesn't
+        assert_eq!(chat_login(cookie, home), Some(a.id));
+        assert_eq!(chat_login(cookie, stranger), None);
+        // an address that only ever had another (stale) cookie accepted doesn't count
+        let b = db.create_account("chat-cookie-stale", Some("password1"), 0).unwrap();
+        db.record_login(b.id, "198.51.100.63").unwrap();
+        let current = db.create_game_session(b.id, 60).unwrap();
+        let elsewhere: std::net::IpAddr = "203.0.113.63".parse().unwrap();
+        crate::sessions::cookie_accepted(b.id, current.wrapping_add(1).max(1), elsewhere);
+        assert_eq!(chat_login(current, elsewhere), None);
+        // IPv6: the accepted address's /64
+        let v6 = db.create_account("chat-cookie-moved-v6", Some("password1"), 0).unwrap();
+        db.record_login(v6.id, "198.51.100.62").unwrap();
+        let c6 = db.create_game_session(v6.id, 60).unwrap();
+        crate::sessions::cookie_accepted(v6.id, c6, "2001:db8:5:6::1".parse().unwrap());
+        assert_eq!(chat_login(c6, "2001:db8:5:6:abcd::2".parse().unwrap()), Some(v6.id));
+        assert_eq!(chat_login(c6, "2001:db8:5:7::1".parse().unwrap()), None);
     }
 
     #[test]

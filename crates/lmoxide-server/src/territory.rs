@@ -65,6 +65,8 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 }
                 account = claimed;
                 cookie = their_cookie;
+                // (chat takes the cookie from this address too: a reconnect from a new one)
+                crate::sessions::cookie_accepted(account, cookie, conn.peer.ip());
                 mode = session.and_then(|(_, m)| crate::instance::Mode::parse(&m)).unwrap_or(mode);
                 crashed = crash;
                 conn.authenticated = true;

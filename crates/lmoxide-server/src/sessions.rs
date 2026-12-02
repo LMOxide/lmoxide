@@ -60,6 +60,23 @@ pub fn set_character(account: u32, character: u32) {
     }
 }
 
+/// account -> the login cookie the territory or game port last accepted for it, and the address
+/// it came from. Chat takes the cookie from there too: after a player's address changes, the
+/// client's reconnect (`LoginFromCrash`) authenticates on the territory again before it
+/// reconnects chat, and the universe login (which records `last_login_ip`) isn't part of it.
+static ACCEPTED_FROM: LazyLock<Mutex<HashMap<u32, (u32, std::net::IpAddr)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The territory or game port accepted `cookie` for `account` from `from`.
+pub fn cookie_accepted(account: u32, cookie: u32, from: std::net::IpAddr) {
+    ACCEPTED_FROM.lock().unwrap().insert(account, (cookie, from));
+}
+
+/// Where the territory or game port last accepted `cookie` for `account` (none if they last
+/// accepted another of its cookies, or none yet).
+pub fn cookie_accepted_from(account: u32, cookie: u32) -> Option<std::net::IpAddr> {
+    ACCEPTED_FROM.lock().unwrap().get(&account).filter(|(c, _)| *c == cookie).map(|(_, ip)| *ip)
+}
+
 /// The character the account plays (its first, the account's id, if none was picked).
 pub fn character_of(account: u32) -> u32 {
     CHARACTERS.lock().unwrap().get(&account).copied().unwrap_or(account)
