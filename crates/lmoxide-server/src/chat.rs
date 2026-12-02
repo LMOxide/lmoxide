@@ -492,6 +492,19 @@ mod tests {
             assert_eq!(chat_login(cookie.wrapping_add(n + 1).max(1), guesser), None);
         }
         assert_eq!(chat_login(cookie, guesser), None);
+        // the usual reconnect: a stale cookie or two, then the current one, from the login address
+        let b = db.create_account("chat-cookie-retry", Some("password1"), 0).unwrap();
+        db.record_login(b.id, "198.51.100.30").unwrap();
+        let fresh = db.create_game_session(b.id, 60).unwrap();
+        let from: std::net::IpAddr = "198.51.100.30".parse().unwrap();
+        for stale in [0, fresh.wrapping_add(1).max(1)] {
+            assert_eq!(chat_login(stale, from), None);
+        }
+        assert_eq!(chat_login(fresh, from), Some(b.id));
+        // an account with no recorded login address (none yet) isn't bound to one
+        let c = db.create_account("chat-cookie-noip", Some("password1"), 0).unwrap();
+        let cookie = db.create_game_session(c.id, 60).unwrap();
+        assert_eq!(chat_login(cookie, "198.51.100.31".parse().unwrap()), Some(c.id));
     }
 
     #[test]
