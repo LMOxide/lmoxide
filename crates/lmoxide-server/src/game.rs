@@ -3986,6 +3986,43 @@ mod tests {
         assert!(editor_login_ok(Mode::Maxed, play, 0, 2));
     }
 
+    /// Every character mode against every login mode: only world editor characters need more
+    /// (an editor login at the editor level); play characters log in with any play login as
+    /// before, at any level, and never from an editor login.
+    #[test]
+    fn editor_login_matrix() {
+        use crate::instance::Mode;
+        for character in Mode::ALL {
+            for login in Mode::ALL {
+                for level in 0..=5 {
+                    let want = match (character.rules().editor, login.rules().editor) {
+                        (true, true) => level >= 3,
+                        (false, false) => true,
+                        _ => false,
+                    };
+                    assert_eq!(editor_login_ok(character, login, level, 3), want, "{} with {} at {level}", character.id(), login.id());
+                }
+            }
+        }
+    }
+
+    /// The mode the universe agent stores with the cookie reads back as that mode (what
+    /// Authenticate2 checks); a cookie without a known mode counts as a play login.
+    #[test]
+    fn cookie_modes_read_back() {
+        use crate::instance::Mode;
+        let db = lmoxide_db::Db::open_in_memory().unwrap();
+        let a = db.create_account("cookie-modes", None, 0).unwrap();
+        for m in Mode::ALL {
+            let cookie = db.create_game_session_in(a.id, 60, m.id()).unwrap();
+            let (account, mode) = db.game_session_mode(cookie).unwrap().unwrap();
+            assert_eq!((account, Mode::parse(&mode)), (a.id, Some(m)));
+        }
+        let cookie = db.create_game_session(a.id, 60).unwrap();
+        assert_eq!(Mode::parse(&db.game_session_mode(cookie).unwrap().unwrap().1), Some(Mode::Progression));
+        assert_eq!(Mode::parse("something-else"), None, "(unwrap_or(Progression) in Authenticate2)");
+    }
+
     #[test]
     fn gm_bits_leave_damage_to_the_server() {
         // with 0x200 the client ignores its own health going down (no health bar, no smash)
