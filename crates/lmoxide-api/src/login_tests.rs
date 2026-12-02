@@ -43,3 +43,20 @@ async fn unknown_and_invalid_names_count_against_the_address_only() {
     assert_eq!(login(&api, [198, 51, 100, 3], "someone", "password1").await, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(login(&api, [198, 51, 100, 4], "someone", "password1").await, StatusCode::OK);
 }
+
+/// The usual case is untouched: a few typos, then the right password logs in, from the same
+/// address, and the address's typos for the account are forgiven.
+#[tokio::test]
+async fn typos_then_the_right_password_log_in() {
+    let api = Api::new(&[]);
+    api.db.create_account("typist", Some("password1"), 0).unwrap();
+    for _ in 0..3 {
+        assert_eq!(login(&api, [198, 51, 100, 10], "typist", "pasword1").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(login(&api, [198, 51, 100, 10], "TYPIST", "password1").await, StatusCode::OK);
+    // forgiven: another 6 typos (9 for the address) still get an answer, not a lockout
+    for _ in 0..6 {
+        assert_eq!(login(&api, [198, 51, 100, 10], "typist", "pasword1").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(login(&api, [198, 51, 100, 10], "typist", "password1").await, StatusCode::OK);
+}
