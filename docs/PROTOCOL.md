@@ -236,12 +236,28 @@ IIR's blob 1 (nested objects created through the map at `0x1ef7a08`) is another 
   echoed it unchanged. On another client it moves the character only in direct-control mode
   (`Vehicle_t::UpdateControlMode`: a player character's vehicle without a move task), placing
   it (SetSyncPos) and keeping it moving at the velocity until the next update.
-- **Movement animations of player characters**: a character built from its spawn records
-  (full update with its MonsterData) shows the look but slides in one pose until its
-  MonsterData changes (`SimpleChar_t::SetStat` 359 -> `SetAnimatedMesh`, which ignores an
-  unchanged mesh), as a minifigure switch does. The server flips the look to the generic body
-  (2212) and back 1.5 s after a player enters a playfield (`game.rs` `refresh_costumes`), for
-  them on every client and for the others on their client.
+- **Movement animations** (walk and run): every look's EMotion FX anim graph (e.g. 208706)
+  plays them from three parameters: `velocity` (the vehicle's speed / scale, set each frame by
+  `n3VisualDynel::Run`), `basewalkspeed` and `baserunspeed` (graph default 5.6, the players'
+  speed). `CoreCharacterFullUpdateIIR::Transfer` sets the float stats 1396–1402 from
+  CharacterStats `movement_*_speed` (fields 40–46, 0 when absent), sets MonsterData (which
+  builds the look), then gives the anim component `SetWalkSpeed(stat 1396)` and
+  `SetRunSpeed(stat 1397)`. `EmotionFXCharacter` caches -1 for both, so a 0 is written to the
+  graph: walk and run don't play and the character slides in its idle pose, while attacks
+  (other parameters) still play. The record's own float stat list doesn't help: it is applied
+  after the core part (`SimpleCharFullUpdateIIR_t::Transfer`). Live sent the speeds in
+  CharacterStats for every character (1460 in the capture); the server does too (`game.rs`
+  `movement_stats`). Until then, every character built from spawn records slid. A look change
+  (`SimpleChar_t::SetStat` 359 -> `SetAnimatedMesh`, which ignores an unchanged mesh) builds a
+  new graph that keeps its 5.6 defaults, which is why flipping a player's look to the generic
+  body (2212) and back 1.5 s after entering a playfield (`refresh_costumes`) made players
+  animate, and why enemies (never flipped) kept sliding.
+- **BCC tree of characters**: live's CharacterStats also carried `bcc` 12488 (stat 21, the
+  CharacterBcc tree: `SimpleChar_t::SetStat` -> `BehaviorControlCenter::SetID`) and
+  `bcc_state` (stat 20, mostly 1). The server sends neither: the client's default tree is the
+  same 12488, but the state node stays empty until a state change (setting 1, the default, does
+  nothing). Walking doesn't need it (the anim graph above); `UpdateMovementAnimation` only uses
+  it to abort the local player's commands on movement.
 - **NPC movement** (recorded session): `MoveTaskIIR_c` with a ListMoveTask of PathMoveTasks
   along navmesh waypoints, sent when the NPC's plan changes (a path in progress was re-sent
   with its current start); `StopIIR_c` (pos, rotation, u8 jump, u8 wait) when it stops;

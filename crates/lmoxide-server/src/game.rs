@@ -3175,7 +3175,8 @@ fn set_costume(id: Id32, monster_data: u32) {
 /// a minifigure switch does (SimpleChar_t::SetStat MonsterData -> SetAnimatedMesh, which
 /// ignores an unchanged mesh). So, a moment after `joined` entered a playfield, its look and
 /// the other players' looks there change to the generic body and back: for `joined` on every
-/// client, and for the others on `joined`'s client.
+/// client, and for the others on `joined`'s client. (The cause was the full update without
+/// movement speeds, `movement_stats`; the new look's anim graph kept its 5.6 defaults.)
 fn refresh_costumes(joined: Id32) {
     tokio::spawn(async move {
         tokio::time::sleep(COSTUME_REFRESH_DELAY).await;
@@ -3859,6 +3860,27 @@ const STORY_RESET_CONFIRM: std::time::Duration = std::time::Duration::from_secs(
 pub const PLAYER_SPEEDS: &[(u32, f32)] =
     &[(1400, 37.5), (1402, 50.0), (1401, 50.0), (1397, 5.6), (1398, 5.6), (1399, 5.6), (1396, 5.6)];
 
+/// The movement speeds (1396–1402) in the full update's CharacterStats, as live sent every
+/// character. `CoreCharacterFullUpdateIIR::Transfer` sets the float stats from these fields
+/// (absent: 0), builds the look, then gives its anim graph WalkSpeed 1396 and RunSpeed 1397
+/// (`basewalkspeed`/`baserunspeed`, against which the graph scales `velocity`). At 0 the walk
+/// and run don't play: the character slides in one pose. (The record's float stat list sets the
+/// same stats again, but SimpleCharFullUpdateIIR_t::Transfer applies it after the core part:
+/// too late for the anim graph.)
+fn movement_stats(speeds: &[(u32, f32)]) -> proto_core_character_iir::CharacterStats {
+    let speed = |stat: u32| speeds.iter().find(|&&(s, _)| s == stat).map(|&(_, v)| v);
+    proto_core_character_iir::CharacterStats {
+        movement_walk_speed: speed(1396),
+        movement_run_speed: speed(1397),
+        movement_sprint_speed: speed(1398),
+        movement_walk_backwards_speed: speed(1399),
+        movement_charge_speed: speed(1400),
+        movement_moving_turn_speed: speed(1401),
+        movement_idle_turn_speed: speed(1402),
+        ..Default::default()
+    }
+}
+
 fn simple_char_full_update(id: Id32, c: &CharSpec) -> bytes::Bytes {
     let (playfield, name, pos) = (c.playfield, c.name, c.pos);
     // players' team (the client's SameTeamAsClient); NPCs have none
@@ -3890,7 +3912,7 @@ fn simple_char_full_update(id: Id32, c: &CharSpec) -> bytes::Bytes {
             monster_data: Some(c.monster_data),
             monster_scale: Some(100),
             cars_group: (c.cars_group != 0).then_some(c.cars_group),
-            ..Default::default()
+            ..movement_stats(&c.speeds)
         }),
         npc_stats: c.npc.clone(),
         team_id: team.as_ref().map(|t| t.0.clone()),
@@ -4027,6 +4049,57 @@ mod tests {
         assert!(own_record(Id32::new(crate::territory::CHARACTER_TYPE, 7), 7));
         assert!(!own_record(Id32::new(crate::territory::CHARACTER_TYPE, 8), 7));
         assert!(!own_record(Id32::new(crate::territory::CHARACTER_TYPE + 1, 7), 7));
+    }
+
+    /// Every character's full update carries its movement speeds in CharacterStats, as live's
+    /// did (a Pirate: 2.1 walk, 4.2 run, ...; players 5.6): the client gives its anim graph
+    /// walk and run speed from them, and with none NPCs and players slid in one pose.
+    #[test]
+    fn full_updates_carry_the_movement_speeds() {
+        use prost::Message;
+        let stats = |c: &CharSpec| {
+            let record = simple_char_full_update(Id32::new(crate::territory::CHARACTER_TYPE, 1_330_698), c);
+            let mut r = Reader::new(&record);
+            assert_eq!(iir::Header::read(&mut r).unwrap().name(), Some("SimpleCharFullUpdateIIR_t"));
+            // dynel, u8 4, u8 0, 5 × u32, name, 6 × u32, float stats, 'B', u32 0, then the core
+            let dynel = r.u32().unwrap() as usize;
+            r.bytes(dynel + 2 + 5 * 4, "dynel").unwrap();
+            r.string().unwrap();
+            r.bytes(6 * 4, "ids").unwrap();
+            let floats = r.u32().unwrap() as usize;
+            r.bytes(floats * 8, "float stats").unwrap();
+            assert_eq!((r.u8().unwrap(), r.u32().unwrap()), (b'B', 0));
+            let n = r.u32().unwrap() as usize;
+            ProtoCoreCharacterIir::decode(r.bytes(n, "core").unwrap()).unwrap().stats.unwrap()
+        };
+        let pirate: &[(u32, f32)] = &[(1396, 2.1), (1397, 4.2), (1398, 8.4), (1399, 2.1), (1400, 8.4), (1401, 50.0), (1402, 50.0)];
+        let spec = |npc: bool| CharSpec {
+            name: if npc { "Pirate" } else { "Ann Nick Last" },
+            playfield: Pf::main(4600),
+            pos: [89.0, 70.0, 90.0],
+            monster_data: if npc { 245_481 } else { 2212 },
+            level: 5,
+            health: 500,
+            max_health: 500,
+            cars_group: if npc { 3 } else { 0 },
+            npc: npc.then(|| proto_core_character_iir::NpcStats { template_id: Some(245_481), ..Default::default() }),
+            speeds: if npc { pirate.into() } else { PLAYER_SPEEDS.into() },
+            rot: npc.then_some(1.0),
+        };
+        for (c, want) in [(spec(true), [2.1, 4.2, 8.4, 2.1, 8.4, 50.0, 50.0]), (spec(false), [5.6, 5.6, 5.6, 5.6, 37.5, 50.0, 50.0])] {
+            let s = stats(&c);
+            let got = [
+                s.movement_walk_speed,
+                s.movement_run_speed,
+                s.movement_sprint_speed,
+                s.movement_walk_backwards_speed,
+                s.movement_charge_speed,
+                s.movement_moving_turn_speed,
+                s.movement_idle_turn_speed,
+            ];
+            assert_eq!(got, want.map(Some), "{}", c.name);
+            assert_eq!(s.monster_data, Some(c.monster_data));
+        }
     }
 
     /// Records the stock client sends for its own character still pass: bytes from the live
