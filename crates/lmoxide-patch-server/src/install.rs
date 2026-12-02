@@ -301,6 +301,22 @@ mod tests {
         assert_eq!(tree.get_ci("rdb/1/ab.rdbres").unwrap().0, "RDB/1/AB.rdbres");
     }
 
+    /// A client file Windows would read as a device or a short name stays out of the manifest
+    /// (which patchers would refuse whole); the files beside it are listed.
+    #[test]
+    fn scan_skips_windows_aliases() {
+        let client = tempfile::tempdir().unwrap();
+        let c = client.path();
+        for f in ["Data/startup.lua", "Data/console.lua", "Data/nul.txt", "Data/FILE~1.TXT", "trailing."] {
+            write(c, f, b"x");
+        }
+        let exclude = build_globset(&[]).unwrap();
+        let tree = scan(&ScanOptions { platform: Platform::Windows, client_dir: c, overlay_dir: None, exclude: &exclude, remove: &[], use_orig: false })
+            .unwrap();
+        let names: Vec<&str> = tree.files.keys().map(String::as_str).collect();
+        assert_eq!(names, ["Data/console.lua", "Data/startup.lua"]);
+    }
+
     #[test]
     fn hashing_uses_the_cache() {
         let client = tempfile::tempdir().unwrap();

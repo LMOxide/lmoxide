@@ -449,6 +449,21 @@ mod tests {
         assert!(matches!(signed.verify(&key.verifying_key()), Err(Error::UnsafePath(_))));
     }
 
+    /// A signed manifest naming a Windows alias of the state dir is refused as a whole.
+    #[test]
+    fn windows_alias_manifest_rejected_even_if_signed() {
+        let key = generate_signing_key();
+        for bad in [".lmoxide./server-key", "LMOXID~1/server-key", "Data/CON.lua"] {
+            let mut m = sample();
+            m.files[0].path = bad.into();
+            let signed = SignedManifest::sign(&m, &key).unwrap();
+            assert!(matches!(signed.verify(&key.verifying_key()), Err(Error::UnsafePath(_))), "{bad:?}");
+        }
+        let mut m = sample();
+        m.files[0].path = "Data/console.lua".into();
+        SignedManifest::sign(&m, &key).unwrap().verify(&key.verifying_key()).unwrap();
+    }
+
     #[test]
     fn case_collisions_only_matter_on_windows() {
         let mut m = sample();

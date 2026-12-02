@@ -623,6 +623,16 @@ mod tests {
         assert!(load_manifest(dir.path()).is_err());
     }
 
+    /// Nothing is written through a name Windows reads as the state dir or a device.
+    #[test]
+    fn refuses_windows_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad in [".lmoxide./server-key", "LMOXID~1/server-key", "Data/nul.txt"] {
+            assert!(matches!(safe_join(dir.path(), bad), Err(Error::UnsafePath(_))), "{bad:?}");
+        }
+        assert_eq!(safe_join(dir.path(), "Data/null.txt").unwrap(), dir.path().join("Data").join("null.txt"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_symlinked_dirs() {

@@ -198,11 +198,28 @@ mod tests {
         }
         // only the top-level state dir is reserved
         check_path("Data/.lmoxide").unwrap();
-        // names Windows reads as something else
-        for bad in [".lmoxide./server-key", ".lmoxide /x", "a/b.", "a/b ", "LMOXID~1/server-key", "Data/FILE~2.TXT", "CON", "nul.txt", "Data/com1.lua", "lpt9", "aux .x"] {
+    }
+
+    /// Names Windows opens as another file or a device are refused; names that only look like
+    /// them (and every name in the stock clients) still pass.
+    #[test]
+    fn windows_aliases() {
+        // trailing dots and spaces are dropped by Windows: `.lmoxide.` is the state dir
+        for bad in [".lmoxide./server-key", ".lmoxide /x", ".LMOXIDE../x", "a/b.", "a/b ", "a/b. .", "Data/x.lua."] {
             assert!(check_path(bad).is_err(), "{bad:?}");
         }
-        for ok in ["Data/console.lua", "Data/com.lua", "Data/com10.txt", "Data/a~b.txt", "Data/null", ".lmoxide2/x", "Data/éé.txt"] {
+        // 8.3 short names
+        for bad in ["LMOXID~1/server-key", "Data/FILE~2.TXT", "x~9"] {
+            assert!(check_path(bad).is_err(), "{bad:?}");
+        }
+        // devices, in any case, with any extension, in any directory
+        for bad in ["CON", "con", "nul.txt", "Data/com1.lua", "COM9", "lpt9", "Lpt1.x.y", "aux .x", "PRN", "conin$", "CONOUT$.txt", "a/NUL/b"] {
+            assert!(check_path(bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            "Data/console.lua", "Data/com.lua", "Data/com10.txt", "Data/lpt.txt", "Data/comx", "Data/a~b.txt", "Data/~x", "Data/null",
+            "Data/auxiliary.dat", "Data/nul_.txt", ".lmoxide2/x", "Data/.hidden", "Data/a.b.c", "Data/éé.txt", "a b/c d.txt", "versions/1.10.0/x",
+        ] {
             check_path(ok).unwrap();
         }
     }
