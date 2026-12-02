@@ -141,8 +141,8 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
                         CLIENTS.lock().unwrap().insert(a, tx.clone());
                     }
                     "NICK" => {
-                        let wanted = rest.trim().trim_start_matches(':');
                         // it goes into every line others receive from us: one IRC word only
+                        let wanted = &one_word(rest.trim().trim_start_matches(':'));
                         if !valid_nick(wanted) {
                             warn!(len = wanted.len(), "chat: NICK refused, not a plain nick");
                             break;
@@ -153,7 +153,7 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
                     "USER" => {
                         // tells go by nick: one character's only
                         if let Some(a) = account
-                            && NICKS.lock().unwrap().iter().any(|(&other, n)| other != a && n.eq_ignore_ascii_case(&nick))
+                            && nick_taken(a, &nick)
                         {
                             warn!(%nick, "chat: nick in use by another character, refused");
                             break;
@@ -232,10 +232,23 @@ async fn handle(sock: TcpStream) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `NICK` with its whitespace runs joined by `_`: a character renamed to two words shows its
+/// whole name, so its client's nick (`<name>-<PlayerID>`) may have a space, which would split
+/// the prefix of every line others get from it.
+fn one_word(nick: &str) -> String {
+    nick.split_whitespace().collect::<Vec<_>>().join("_")
+}
+
 /// Whether a client's `NICK` can be used as it is: one IRC word (the client's is
 /// `<name>-<PlayerID>`), without characters that end or restructure a line's prefix.
 fn valid_nick(nick: &str) -> bool {
     (1..=64).contains(&nick.len()) && !nick.chars().any(|c| c.is_whitespace() || c.is_control() || "!@:#,*?".contains(c))
+}
+
+/// Whether another character's chat connection has `nick` (tells go by nick). The same
+/// character reconnecting keeps its own.
+fn nick_taken(account: u32, nick: &str) -> bool {
+    NICKS.lock().unwrap().iter().any(|(&other, n)| other != account && n.eq_ignore_ascii_case(nick))
 }
 
 async fn join(account: u32, nick: &str, channel: &str, wr: &mut tokio::net::tcp::OwnedWriteHalf) -> std::io::Result<()> {
@@ -455,10 +468,34 @@ mod tests {
 
     #[test]
     fn nicks_are_one_plain_word() {
-        assert!(valid_nick("Sparky-50001"));
+        for ok in ["Sparky-50001", "Fantastic-16780472", "O'Brick-7", "Zoë-12", "a"] {
+            assert!(valid_nick(ok), "{ok:?}");
+        }
         for bad in ["", "a b", "a\rb", "Server!u@1.0.0", "x:y", "#chan", "a,b", &"x".repeat(65)] {
             assert!(!valid_nick(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn two_word_names_make_one_word_nicks() {
+        assert_eq!(one_word("Grumpy Axe-9300001"), "Grumpy_Axe-9300001");
+        assert_eq!(one_word("Sparky-50001"), "Sparky-50001");
+        assert_eq!(one_word("a \t b"), "a_b");
+        assert!(valid_nick(&one_word("Grumpy Axe-9300001")));
+        // what is left after joining is still checked
+        assert!(!valid_nick(&one_word("x y\u{7}z")));
+        assert!(!valid_nick(&one_word("Server!u@1.0.0 x")));
+    }
+
+    #[test]
+    fn a_nick_belongs_to_one_character() {
+        NICKS.lock().unwrap().insert(9_300_001, "Taken-9300001".into());
+        assert!(nick_taken(9_300_002, "taken-9300001"));
+        // the same character reconnecting, and other nicks, are fine
+        assert!(!nick_taken(9_300_001, "Taken-9300001"));
+        assert!(!nick_taken(9_300_002, "Other-9300002"));
+        NICKS.lock().unwrap().remove(&9_300_001);
+        assert!(!nick_taken(9_300_002, "Taken-9300001"));
     }
 
     #[test]
