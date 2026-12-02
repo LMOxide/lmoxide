@@ -620,6 +620,31 @@ mod tests {
         assert_eq!(db.character_name(b.id).unwrap().as_deref(), Some("Zoë O'Brick-Smith"));
     }
 
+    /// Names are 1-3 words of letters, digits, `'` and `-`: what players pick or type in game, but
+    /// nothing that renders as markup, mentions or links where the name is shown.
+    #[test]
+    fn character_names_are_plain_words() {
+        for (name, want) in [
+            ("Fantastic Sparky Burrito", "Fantastic Sparky Burrito"),
+            ("  Grumpy   Axe ", "Grumpy Axe"),
+            ("Metric", "Metric"),
+            ("Brick2000", "Brick2000"),
+            ("O'Brick Smith-Jones", "O'Brick Smith-Jones"),
+            ("Zoë Ångström", "Zoë Ångström"),
+            ("Tab\tSeparated", "Tab Separated"),
+        ] {
+            assert_eq!(validate_character_name(name).unwrap(), want, "{name:?}");
+        }
+        assert_eq!(validate_character_name(&"x".repeat(32)).unwrap(), "x".repeat(32));
+        let bad = [
+            "", "   ", "One Two Three Four", &"x".repeat(33), "a\u{7}b", "a\u{200b}b", "a\u{202e}b", "**Admin**", "[x](y)", "<@123>",
+            "@everyone", "#heading", "`code`", "under_score", "dot.com", "https://x", "a|b", "smile🙂",
+        ];
+        for name in bad {
+            assert!(matches!(validate_character_name(name), Err(Error::Invalid(_))), "{name:?}");
+        }
+    }
+
     pub(crate) fn blank() -> Character {
         Character {
             name: String::new(),

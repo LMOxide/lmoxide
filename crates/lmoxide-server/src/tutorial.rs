@@ -433,6 +433,24 @@ mod tests {
         assert_eq!(name_candidates("A", "B", "Elk").count(), wheel.len());
     }
 
+    /// Every name the creation screen can pick passes the character name check (claim_name stores
+    /// it through it), so stricter names refuse nothing a new character can get.
+    #[test]
+    fn creation_screen_names_are_valid_names() {
+        #[derive(serde::Deserialize)]
+        struct Lists {
+            first: Vec<String>,
+            nick: Vec<String>,
+            last: Vec<String>,
+        }
+        let l: Lists = serde_json::from_str(include_str!("../../../data/creation_names.json")).unwrap();
+        for n in l.first.iter().chain(&l.nick).chain(&l.last) {
+            assert_eq!(lmoxide_db::validate_character_name(n).unwrap(), *n, "{n:?}");
+        }
+        let (first, nick) = (&l.first[0], &l.nick[0]);
+        assert!(name_candidates(first, nick, &l.last[0]).all(|n| lmoxide_db::validate_character_name(&n).ok().as_deref() == Some(n.as_str())));
+    }
+
     #[test]
     fn data() {
         assert_eq!(CONTENT.triggers.len(), TRIGGERS.len());

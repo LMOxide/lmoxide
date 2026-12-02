@@ -136,6 +136,11 @@ async fn admins_rename_characters() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = api.call("PATCH", &path, Some(&admin), Some(rename("One Two Three Four"))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // markup and links are refused before the game server is asked
+    for bad in ["[click](https://x.y)", "<@123>", "**Admin**"] {
+        let (s, _) = api.call("PATCH", &path, Some(&admin), Some(rename(bad))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
     let (s, _) = api.call("PATCH", &path, Some(&admin), Some(rename("grumpy MAXIMUM axe"))).await;
     assert_eq!(s, StatusCode::CONFLICT);
     let (s, _) = api.call("PATCH", "/v1/characters/12345", Some(&admin), Some(rename("New Name"))).await;
@@ -143,4 +148,6 @@ async fn admins_rename_characters() {
     // checked, then renamed by the game server (none set up here)
     let (s, _) = api.call("PATCH", &path, Some(&admin), Some(rename("New Name"))).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    let (s, _) = api.call("PATCH", &path, Some(&admin), Some(rename("Zoë O'Brick-Smith 2"))).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "letters, digits, ' and - pass the check");
 }
