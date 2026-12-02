@@ -136,6 +136,30 @@ pub enum Trust {
     FirstUse,
 }
 
+/// Whether a server key may be trusted on first use from `base_url` (a [`Client::base_url`]):
+/// over https, or over plain http only to a host on this machine or the local network (loopback,
+/// private and link-local addresses, a single-label name, `.local`, `.lan`, `.home.arpa`). Over
+/// http to anything else, whoever is on the path could hand a fresh install their own key, which
+/// then also signs patcher updates: the key must come from the operator (`--trust`).
+pub fn first_use_allowed(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else { return false };
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            let Some(host) = url.host_str() else { return false };
+            match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+                Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+                Err(_) => {
+                    let name = host.trim_end_matches('.').to_ascii_lowercase();
+                    name == "localhost" || !name.contains('.') || [".localhost", ".local", ".lan", ".home.arpa"].iter().any(|s| name.ends_with(s))
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Where the trusted key of an install is kept.
 pub fn trusted_key_path(install_dir: &Path) -> PathBuf {
     install_dir.join(STATE_DIR).join("server-key")
@@ -151,6 +175,18 @@ pub fn stored_key(install_dir: &Path) -> Result<Option<VerifyingKey>> {
 }
 
 impl Trust {
+    /// Refuses [`Trust::FirstUse`] for a fresh install (no stored key) where [`first_use_allowed`]
+    /// says no. Installs that already have a key, and explicit keys, are unaffected.
+    pub fn check_first_use(&self, install_dir: &Path, base_url: &str) -> Result<()> {
+        if matches!(self, Trust::FirstUse) && stored_key(install_dir)?.is_none() && !first_use_allowed(base_url) {
+            return Err(Error::Other(format!(
+                "{base_url} is plain http to a public host: a key first seen there can't be trusted.\n\
+                 Use https://, or pass --trust <key> with the key the server's operator publishes"
+            )));
+        }
+        Ok(())
+    }
+
     /// Verifies `signed` for `platform` and returns the manifest. On success the trusted key
     /// is stored in `install_dir`; [`Trust::FirstUse`] fails with [`Error::KeyMismatch`] if the
     /// server's key changed since (re-run with an explicit key to accept a new one).
@@ -212,6 +248,35 @@ mod tests {
         Trust::Key(b.verifying_key()).verify(dir.path(), &signed(&b), Platform::Linux).unwrap();
         assert_eq!(stored_key(dir.path()).unwrap(), Some(b.verifying_key()));
         assert!(Trust::Key(a.verifying_key()).verify(dir.path(), &signed(&b), Platform::Linux).is_err());
+    }
+
+    #[test]
+    fn first_use_only_over_https_or_locally() {
+        for ok in ["https://lmo.example", "http://127.0.0.1:8080", "http://192.168.1.10:8080", "http://10.0.0.5", "http://[::1]:8080", "http://[fd00::5]", "http://localhost:8080", "http://gamebox:8080", "http://gamebox.lan", "http://pc.local"] {
+            assert!(first_use_allowed(ok), "{ok}");
+        }
+        for bad in ["http://lmo.example", "http://lmo.example:8080", "http://203.0.113.5", "http://[2001:db8::1]", "ftp://lmo.example", "nonsense"] {
+            assert!(!first_use_allowed(bad), "{bad}");
+        }
+        assert!(!first_use_allowed(Client::new("lmo.example:8080").unwrap().base_url()));
+    }
+
+    /// A fresh install over public http needs an explicit key; https, local servers, installs that
+    /// already trust a key and `--trust` go ahead as before.
+    #[test]
+    fn first_use_refused_only_for_fresh_installs_over_public_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = generate_signing_key();
+        let public = Client::new("lmo.example:8080").unwrap();
+        let err = Trust::FirstUse.check_first_use(dir.path(), public.base_url()).unwrap_err().to_string();
+        assert!(err.contains("--trust") && err.contains("http://lmo.example:8080"), "{err}");
+        Trust::Key(key.verifying_key()).check_first_use(dir.path(), public.base_url()).unwrap();
+        Trust::FirstUse.check_first_use(dir.path(), "https://lmo.example").unwrap();
+        Trust::FirstUse.check_first_use(dir.path(), Client::new("192.168.1.10:8080").unwrap().base_url()).unwrap();
+        // an install that already trusts a key keeps updating over http (the key is checked)
+        Trust::Key(key.verifying_key()).verify(dir.path(), &signed(&key), Platform::Linux).unwrap();
+        Trust::FirstUse.check_first_use(dir.path(), public.base_url()).unwrap();
+        Trust::FirstUse.verify(dir.path(), &signed(&key), Platform::Linux).unwrap();
     }
 
     #[test]
