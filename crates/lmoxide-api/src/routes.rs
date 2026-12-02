@@ -711,6 +711,49 @@ pub(crate) fn account_dto(db: &lmoxide_db::Db, a: lmoxide_db::Account, show_ip: 
 /// Largest survey request (an imported set).
 pub const SURVEY_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
+/// `POST /v1/survey/commit` with an `author` other than the caller (committing another editor's
+/// changes onto that editor's branch) is for moderate-scope callers: a contributor commits only
+/// their own changes. The game server names the caller from the actor as `author_of` does (what
+/// follows the first `:`).
+fn commits_for_others(auth: &Auth, method: &axum::http::Method, path: &str, body: &[u8]) -> Result<(), ApiError> {
+    if method != axum::http::Method::POST || auth.scope.is_some_and(|s| s >= Scope::Moderate) {
+        return Ok(());
+    }
+    let decoded = percent_decode(path);
+    if decoded.trim_matches('/') != "commit" {
+        return Ok(());
+    }
+    let me: String = auth.actor.split_once(':').map_or(auth.actor.as_str(), |(_, n)| n).chars().take(64).collect();
+    let author = serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|v| v.get("author")?.as_str().map(str::to_owned));
+    match author {
+        Some(a) if !a.is_empty() && a != me => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_your_changes",
+            "a contributor commits their own changes: leave out `author`",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `%XX` decoded (invalid escapes kept as they are), to compare a path with a route.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `/v1/survey/{*path}`: the world editor's routes (docs/SURVEY.md "API": placing, selecting,
 /// hiding, notes, scripts, import and export), passed on to the game server as they are, with
 /// the caller as the author of what they change. Accounts from `--editor-gm-level` (the
@@ -727,6 +770,7 @@ pub async fn survey(
     auth.require_editor(&state)?;
     // the path as sent: ids with slashes in them come percent-encoded (`spawn%2F4200%2F...`)
     let path = uri.path().strip_prefix("/v1/survey/").unwrap_or_default();
+    commits_for_others(&auth, &method, path, &body)?;
     let target = match uri.query() {
         Some(q) => format!("{path}?{q}"),
         None => path.to_string(),
@@ -2069,5 +2113,35 @@ mod content_tests {
         for (o, n) in old.iter().zip(new) {
             assert_eq!(serde_json::to_value(o).unwrap(), serde_json::to_value(n).unwrap(), "{}", o.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod commit_author_tests {
+    use super::*;
+
+    fn auth(actor: &str, scope: Option<Scope>) -> Auth {
+        Auth { actor: actor.into(), scope, account: Some(1), token: None, password_reset: false, gm_level: Some(2) }
+    }
+
+    #[test]
+    fn contributors_commit_only_their_own_changes() {
+        let post = axum::http::Method::POST;
+        let me = auth("account:bob.smith", None);
+        let body = |a: &str| serde_json::to_vec(&serde_json::json!({ "message": "m", "author": a })).unwrap();
+        // their own, or no author: passed on
+        assert!(commits_for_others(&me, &post, "commit", &body("bob.smith")).is_ok());
+        assert!(commits_for_others(&me, &post, "commit", br#"{"message":"m"}"#).is_ok());
+        assert!(commits_for_others(&me, &post, "commit", &body("")).is_ok());
+        // someone else's: refused, however the path is spelled
+        for path in ["commit", "commit/", "%63ommit", "%63%6f%6d%6d%69%74"] {
+            assert!(commits_for_others(&me, &post, path, &body("bob_smith")).is_err(), "{path}");
+        }
+        // other routes and methods aren't looked at
+        assert!(commits_for_others(&me, &post, "features", &body("alice")).is_ok());
+        assert!(commits_for_others(&me, &axum::http::Method::GET, "commit", &body("alice")).is_ok());
+        // moderators and admins may
+        assert!(commits_for_others(&auth("account:mod", Some(Scope::Moderate)), &post, "commit", &body("alice")).is_ok());
+        assert!(commits_for_others(&auth("api-key:tool", Some(Scope::Admin)), &post, "commit", &body("alice")).is_ok());
     }
 }
