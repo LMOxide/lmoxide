@@ -188,14 +188,20 @@ fn authenticate(cfg: &Config, conn: &Conn, username: &str, challenge: &str, answ
             db.audit_account("login", "set-first-password", &a, None).map_err(internal)?;
             a
         }
-        Some(_) => return Err(fail("the account has no password yet (lmoxide-server account passwd)")),
+        Some(_) => {
+            lmoxide_db::burn_password_check(&password);
+            return Err(fail("the account has no password yet (lmoxide-server account passwd)"));
+        }
         None if cfg.auto_register => {
             let a = db.create_account(username, Some(&password), 0).map_err(|e| fail(&e.to_string()))?;
             db.audit_account("login", "auto-register", &a, None).map_err(internal)?;
             info!(%username, account = a.id, "account registered on first login");
             a
         }
-        None => return Err(fail("no such account")),
+        None => {
+            lmoxide_db::burn_password_check(&password);
+            return Err(fail("no such account"));
+        }
     };
     keys.succeeded();
     if let Some(ban) = account.active_ban() {

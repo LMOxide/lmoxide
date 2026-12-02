@@ -1191,7 +1191,11 @@ async fn login(
     let st = state.clone();
     let ttl = session_ttl(&state, c.remember);
     let result = blocking(&state, move |db| {
-        let Some(a) = db.account_by_name(&c.username)? else { return Ok(Err(Failed::NoAccount)) };
+        let Some(a) = db.account_by_name(&c.username)? else {
+            // as long as a wrong password takes, so timing doesn't tell which usernames exist
+            lmoxide_db::burn_password_check(&c.password);
+            return Ok(Err(Failed::NoAccount));
+        };
         if !db.verify_password(a.id, &c.password)? || a.active_ban().is_some() {
             return Ok(Err(Failed::WrongPassword));
         }

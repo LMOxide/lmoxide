@@ -60,3 +60,22 @@ async fn typos_then_the_right_password_log_in() {
     }
     assert_eq!(login(&api, [198, 51, 100, 10], "typist", "password1").await, StatusCode::OK);
 }
+
+/// An unknown username costs the same password check as a wrong password: the same answer,
+/// and no quick return that would tell which usernames exist. Real logins are unaffected.
+#[tokio::test]
+async fn unknown_usernames_take_as_long_as_wrong_passwords() {
+    let api = Api::new(&[]);
+    api.db.create_account("timed", Some("password1"), 0).unwrap();
+    // (the first unknown name also makes the dummy hash)
+    assert_eq!(login(&api, [198, 51, 100, 20], "nobody-at-all", "password1").await, StatusCode::UNAUTHORIZED);
+    let t = std::time::Instant::now();
+    assert_eq!(login(&api, [198, 51, 100, 21], "timed", "wrong-password").await, StatusCode::UNAUTHORIZED);
+    let wrong = t.elapsed();
+    let t = std::time::Instant::now();
+    assert_eq!(login(&api, [198, 51, 100, 22], "nobody-at-all", "wrong-password").await, StatusCode::UNAUTHORIZED);
+    let unknown = t.elapsed();
+    // the same Argon2 work (generous: the machine may be busy)
+    assert!(unknown * 10 > wrong, "wrong password {wrong:?}, unknown name {unknown:?}");
+    assert_eq!(login(&api, [198, 51, 100, 23], "timed", "password1").await, StatusCode::OK);
+}
