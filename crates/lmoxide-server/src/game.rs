@@ -497,6 +497,17 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 let blob = r.bytes(len, "blob")?;
                 let mut br = Reader::new(blob);
                 let h = iir::Header::read(&mut br)?;
+                // everything below treats the record's identity as the player who did it: a
+                // client may only speak for its own character
+                if !own_record(h.identity, character) {
+                    // (the stock client sends LookAtIIR_t for NPCs it turns to: ignored anyway)
+                    if h.name() == Some("LookAtIIR_t") {
+                        debug!(character, identity = ?h.identity, "client LookAtIIR_t for another identity, dropped");
+                    } else {
+                        warn!(character, identity = ?h.identity, iir = h.name().unwrap_or("?"), "client IIR for another identity, dropped");
+                    }
+                    continue;
+                }
                 let rest = br.remaining();
                 debug!(iir = h.name().unwrap_or("?"), identity = ?h.identity, rest = %crate::conn::hex(rest), "client IIR");
                 match h.name() {
@@ -3968,6 +3979,11 @@ fn editor_login_ok(character: crate::instance::Mode, login: crate::instance::Mod
     if character.rules().editor { login.rules().editor && gm_level >= editor_level } else { !login.rules().editor }
 }
 
+/// Whether a client record's identity is the connection's own character.
+fn own_record(identity: Id32, character: u32) -> bool {
+    identity == Id32::new(crate::territory::CHARACTER_TYPE, character)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4002,6 +4018,48 @@ mod tests {
                     };
                     assert_eq!(editor_login_ok(character, login, level, 3), want, "{} with {} at {level}", character.id(), login.id());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn client_records_speak_only_for_their_character() {
+        assert!(own_record(Id32::new(crate::territory::CHARACTER_TYPE, 7), 7));
+        assert!(!own_record(Id32::new(crate::territory::CHARACTER_TYPE, 8), 7));
+        assert!(!own_record(Id32::new(crate::territory::CHARACTER_TYPE + 1, 7), 7));
+    }
+
+    /// Records the stock client sends for its own character still pass: bytes from the live
+    /// capture (character 50000:16780472), and every record kind this server handles. The same
+    /// kinds naming another character or an NPC are dropped.
+    #[test]
+    fn own_client_records_still_pass() {
+        let me = 16_780_472;
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let live = [
+            ("QuestCooldownIIR", "9cc129c50000c35001000cb80100000004000003f100000000"),
+            ("QuestRewardSelectionIIR_c", "80138d7b0000c35001000cb8010000003700000000"),
+            ("CoreClaimIIR", "06ec12550000c35001000cb80007"),
+            ("CharacterActionIIR_t", "6b6fd3680000c35001000cb8000000002000000000000000000000000000000000000000000000000000000000"),
+        ];
+        for (name, record) in live {
+            let h = iir::Header::read(&mut Reader::new(&hex(record))).unwrap();
+            assert_eq!(h.name(), Some(name));
+            assert!(own_record(h.identity, me), "{name}");
+            assert!(!own_record(h.identity, me + 1), "{name}");
+        }
+        let handled = [
+            "CharInPlayIIR_t", "BehaviorControlCenterIIR_c", "CoreProjectileIIR", "KnubotAnswerIIR", "MoveInventoryItemIIR_t", "QuestCooldownIIR",
+            "CharDCMoveIIR_t", "MoveTaskIIR_c",
+        ];
+        for name in handled {
+            let read = |id: Id32| iir::Header::read(&mut Reader::new(&iir::record(name, id, false, |w| w.u32(0)))).unwrap();
+            let h = read(Id32::new(crate::territory::CHARACTER_TYPE, me));
+            assert_eq!(h.name(), Some(name));
+            assert!(own_record(h.identity, me), "{name}");
+            // another player (seen in the live capture), an NPC
+            for other in [Id32::new(crate::territory::CHARACTER_TYPE, 16_799_827), Id32::new(crate::territory::CHARACTER_TYPE, 1_330_698)] {
+                assert!(!own_record(read(other).identity, me), "{name}");
             }
         }
     }
