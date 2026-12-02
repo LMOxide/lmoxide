@@ -530,8 +530,15 @@ const BANNER_LANGUAGES: &[&str] = &["en", "de", "fr", "es"];
 /// `bannerconfig.xml`.
 const DEFAULT_BANNERS: &str = include_str!("../../../data/patcher-banners.xml");
 /// Funcom's banners, still hosted (2026-11): `/banner/<file>` not in `--banner-dir` is fetched
-/// from here once and kept in `<data-dir>/banner-cache/`.
-const FUNCOM_BANNERS: &str = "http://cdn.funcom.com/lego/patcherbanner/";
+/// from here once and kept in `<data-dir>/banner-cache/`, if it is one of [`FUNCOM_BANNER_NAMES`].
+/// Over HTTPS, so nobody on the way can plant an image that the cache then serves to every patcher.
+const FUNCOM_BANNERS: &str = "https://cdn.funcom.com/lego/patcherbanner/";
+/// The banners on Funcom's CDN (data/patcher-banners.xml lists them): these in every one of
+/// [`BANNER_LANGUAGES`] (`<name>_<lang>.jpg`)...
+const FUNCOM_BANNERS_LOCALISED: &[&str] = &["welcome", "welcome2", "s14", "s15", "brickagain"];
+/// ...and these in English only (`<name>_en.jpg`).
+const FUNCOM_BANNERS_ENGLISH: &[&str] =
+    &["thanksgiving", "stars", "firstpatch", "new_membership_rewards", "nonmember1", "nonmember_2", "member2", "member3"];
 /// Largest banner fetched from Funcom (theirs are 0.15-1.2 MB).
 const MAX_BANNER_BYTES: usize = 8 << 20;
 /// Seconds per banner listed from `--banner-dir`'s images (live's `DisplayTime`).
@@ -588,21 +595,50 @@ pub async fn banner_image(State(app): State<Arc<App>>, Path(file): Path<String>)
     resp
 }
 
+/// Whether `file` is one of Funcom's banners ([`FUNCOM_BANNERS_LOCALISED`],
+/// [`FUNCOM_BANNERS_ENGLISH`]): only those are fetched, so a request for any other name costs no
+/// request to the CDN.
+fn is_funcom_banner(file: &str) -> bool {
+    let Some((name, lang)) = file.strip_suffix(".jpg").and_then(|f| f.rsplit_once('_')) else { return false };
+    (FUNCOM_BANNERS_LOCALISED.contains(&name) && BANNER_LANGUAGES.contains(&lang))
+        || (FUNCOM_BANNERS_ENGLISH.contains(&name) && lang == "en")
+}
+
 /// Funcom's banner `file` in `cache`, fetched from its CDN the first time.
 async fn funcom_banner(cache: &std::path::Path, file: &str) -> Option<PathBuf> {
+    if !is_funcom_banner(file) {
+        return None;
+    }
     let path = cache.join(file);
+    if path.is_file() {
+        return Some(path);
+    }
+    // one fetch at a time: the names are few, and each is fetched once
+    static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = FETCHING.lock().await;
     if path.is_file() {
         return Some(path);
     }
     let url = format!("{FUNCOM_BANNERS}{file}");
     let fetched = async {
-        let resp = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?.get(&url).send().await?;
+        let mut resp = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?.get(&url).send().await?;
         let ok = resp.status().is_success()
             && resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("image/"));
-        Ok::<_, reqwest::Error>(if ok { Some(resp.bytes().await?) } else { None })
+        if !ok {
+            return Ok::<_, reqwest::Error>(None);
+        }
+        // read up to the limit, not whatever the answer holds
+        let mut data = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if data.len() + chunk.len() > MAX_BANNER_BYTES {
+                return Ok(None);
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(Some(data))
     };
     let data = match fetched.await {
-        Ok(Some(data)) if data.len() <= MAX_BANNER_BYTES => data,
+        Ok(Some(data)) => data,
         Ok(_) => {
             warn!(%url, "no such banner on Funcom's CDN");
             return None;
@@ -1112,6 +1148,31 @@ mod tests {
         assert_eq!(status(&own, "notes.secret").await, StatusCode::NOT_FOUND);
         assert_eq!(status(&own, "ClientLog.txt").await, StatusCode::OK);
         assert_eq!(status(&own, "Data/x.bin").await, StatusCode::OK);
+    }
+
+    #[test]
+    fn only_funcoms_banners_are_fetched() {
+        for f in ["welcome_en.jpg", "welcome2_de.jpg", "s14_fr.jpg", "s15_es.jpg", "brickagain_de.jpg", "nonmember_2_en.jpg", "stars_en.jpg"] {
+            assert!(is_funcom_banner(f), "{f}");
+        }
+        for f in ["random123.jpg", "welcome_it.jpg", "stars_de.jpg", "welcome_en.png", "welcome.jpg", "x_welcome_en.jpg", "_en.jpg"] {
+            assert!(!is_funcom_banner(f), "{f}");
+        }
+        // every banner the default list names is one
+        for lang in BANNER_LANGUAGES {
+            let xml = fill_banner_config(DEFAULT_BANNERS, "", lang);
+            for url in xml.split("ImageURL=\"").skip(1) {
+                let file = &url[..url.find('"').unwrap()];
+                assert!(is_funcom_banner(file), "{file}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_names_are_not_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(funcom_banner(dir.path(), "random123.jpg").await, None);
+        assert!(!dir.path().join("random123.jpg").exists());
     }
 
     #[test]

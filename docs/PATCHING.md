@@ -53,8 +53,10 @@ The client's patcher window (before "Play") shows the banners `/banner` lists, o
 Without `--banner-dir` the list is [`data/patcher-banners.xml`](../data/patcher-banners.xml), built
 into the server: Funcom's two welcome banners and the Series 14 and 15 announcements. Their images are served
 at `/banner/<file>` from `<data-dir>/banner-cache/`; the first request for one fetches it from
-Funcom's CDN (`http://cdn.funcom.com/lego/patcherbanner/`, still up in 2026-11), so the
-banners keep working if the CDN goes away. Nothing to set up.
+Funcom's CDN over HTTPS (`https://cdn.funcom.com/lego/patcherbanner/`, still up in 2026-11), so the
+banners keep working if the CDN goes away. Only the banner names Funcom published (the ones
+listed in `data/patcher-banners.xml`'s comment) are fetched; any other name not in `--banner-dir` is
+a 404 without a request to the CDN. Nothing to set up.
 
 With `--banner-dir <dir>`, read on every request:
 
