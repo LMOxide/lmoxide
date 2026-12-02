@@ -21,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 pub use account_friends::{AccountFriend, FriendRequestNotice, FriendState, Requested};
-pub use accounts::{Account, Ban};
+pub use accounts::{Account, Ban, validate_username};
 pub use api::{ApiKey, Scope, SessionInfo};
 pub use discord::{CodePurpose, DiscordLink, validate_discord_id};
 pub use characters::{Character, CharacterSummary, Defeat, QuestState, Visit, validate_character_name};

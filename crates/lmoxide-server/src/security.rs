@@ -38,18 +38,28 @@ impl Drop for ConnectionGuard {
 
 /// Failures allowed per key within [`WINDOW`] before it is locked out for the rest of it.
 const MAX_FAILURES: usize = 10;
+/// Wrong passwords allowed for one account from all addresses together ([`allowed_n`]): high,
+/// so that others can't lock a player out, but a ceiling for guessing from many addresses.
+pub const MAX_ACCOUNT_FAILURES: usize = 100;
 const WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Keys kept before expired ones are swept out (and the most a sweep leaves).
+const SWEEP_AT: usize = 50_000;
 
-/// Recent failures by key (`ip:<addr>`, `user:<name>`).
+/// Recent failures by key (`ip:<addr>`, `user:<addr>:<name>`, `user:<name>`).
 static FAILURES: LazyLock<Mutex<HashMap<String, Vec<Instant>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Whether `key` may try again (fewer than [`MAX_FAILURES`] recent failures).
 pub fn allowed(key: &str) -> bool {
+    allowed_n(key, MAX_FAILURES)
+}
+
+/// Whether `key` may try again (fewer than `max` recent failures).
+pub fn allowed_n(key: &str, max: usize) -> bool {
     let mut f = FAILURES.lock().unwrap();
     let now = Instant::now();
     let Some(times) = f.get_mut(key) else { return true };
     times.retain(|t| now.duration_since(*t) < WINDOW);
-    let ok = times.len() < MAX_FAILURES;
+    let ok = times.len() < max;
     if times.is_empty() {
         f.remove(key);
     }
@@ -58,11 +68,23 @@ pub fn allowed(key: &str) -> bool {
 
 pub fn failed(key: &str) {
     let mut f = FAILURES.lock().unwrap();
+    record_failure(&mut f, key, Instant::now());
+}
+
+fn record_failure(f: &mut HashMap<String, Vec<Instant>>, key: &str, now: Instant) {
+    // keys nobody asks about again would stay forever: sweep the expired ones out, and if
+    // that isn't enough, start over (a flood of distinct keys)
+    if f.len() >= SWEEP_AT && !f.contains_key(key) {
+        f.retain(|_, times| times.last().is_some_and(|t| now.duration_since(*t) < WINDOW));
+        if f.len() >= SWEEP_AT {
+            f.clear();
+        }
+    }
     let times = f.entry(key.to_string()).or_default();
-    times.push(Instant::now());
+    times.push(now);
     // keep memory bounded if a key is hammered
-    if times.len() > MAX_FAILURES * 2 {
-        times.drain(..times.len() - MAX_FAILURES * 2);
+    if times.len() > MAX_ACCOUNT_FAILURES {
+        times.drain(..times.len() - MAX_ACCOUNT_FAILURES);
     }
 }
 
@@ -84,6 +106,34 @@ mod tests {
         assert!(!allowed(key));
         succeeded(key);
         assert!(allowed(key));
+    }
+
+    #[test]
+    fn allowed_n_counts_up_to_its_own_ceiling() {
+        let key = "user:test-allowed-n";
+        for _ in 0..MAX_FAILURES {
+            failed(key);
+        }
+        assert!(!allowed(key));
+        assert!(allowed_n(key, MAX_ACCOUNT_FAILURES));
+        for _ in MAX_FAILURES..MAX_ACCOUNT_FAILURES {
+            failed(key);
+        }
+        assert!(!allowed_n(key, MAX_ACCOUNT_FAILURES));
+    }
+
+    #[test]
+    fn sweep_drops_expired_keys() {
+        let mut f = HashMap::new();
+        let now = Instant::now();
+        let old = now.checked_sub(WINDOW + Duration::from_secs(1)).unwrap();
+        for i in 0..SWEEP_AT - 1 {
+            f.insert(format!("ip:old-{i}"), vec![old]);
+        }
+        f.insert("ip:recent".to_string(), vec![now]);
+        record_failure(&mut f, "ip:new", now);
+        assert_eq!(f.len(), 2);
+        assert!(f.contains_key("ip:recent") && f.contains_key("ip:new"));
     }
 
     #[test]

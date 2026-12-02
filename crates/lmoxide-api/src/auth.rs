@@ -201,7 +201,12 @@ pub async fn rate_limit(
 
 /// Failed logins/registrations allowed per key within [`FAIL_WINDOW`].
 const MAX_FAILURES: usize = 10;
+/// Wrong passwords allowed for one account from all addresses together ([`Lockout::allowed_n`]):
+/// high, so that others can't lock a player out, but a ceiling for guessing from many addresses.
+pub const MAX_ACCOUNT_FAILURES: usize = 100;
 const FAIL_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Keys kept before expired ones are swept out (and the most a sweep leaves).
+const SWEEP_AT: usize = 50_000;
 
 #[derive(Default)]
 pub struct Lockout {
@@ -210,19 +215,37 @@ pub struct Lockout {
 
 impl Lockout {
     pub fn allowed(&self, key: &str) -> bool {
+        self.allowed_n(key, MAX_FAILURES)
+    }
+
+    /// Whether `key` may try again (fewer than `max` recent failures).
+    pub fn allowed_n(&self, key: &str, max: usize) -> bool {
         let mut f = self.failures.lock().unwrap();
         let now = Instant::now();
         let Some(times) = f.get_mut(key) else { return true };
         times.retain(|t| now.duration_since(*t) < FAIL_WINDOW);
-        times.len() < MAX_FAILURES
+        let ok = times.len() < max;
+        if times.is_empty() {
+            f.remove(key);
+        }
+        ok
     }
 
     pub fn failed(&self, key: &str) {
         let mut f = self.failures.lock().unwrap();
+        let now = Instant::now();
+        // keys nobody asks about again would stay forever: sweep the expired ones out, and if
+        // that isn't enough, start over (a flood of distinct keys)
+        if f.len() >= SWEEP_AT && !f.contains_key(key) {
+            f.retain(|_, times| times.last().is_some_and(|t| now.duration_since(*t) < FAIL_WINDOW));
+            if f.len() >= SWEEP_AT {
+                f.clear();
+            }
+        }
         let times = f.entry(key.to_string()).or_default();
-        times.push(Instant::now());
-        if times.len() > MAX_FAILURES * 2 {
-            times.drain(..times.len() - MAX_FAILURES * 2);
+        times.push(now);
+        if times.len() > MAX_ACCOUNT_FAILURES {
+            times.drain(..times.len() - MAX_ACCOUNT_FAILURES);
         }
     }
 
@@ -253,5 +276,22 @@ mod tests {
         assert!(!l.allowed("k"));
         l.succeeded("k");
         assert!(l.allowed("k"));
+    }
+
+    #[test]
+    fn lockout_forgets_emptied_and_swept_keys() {
+        let l = Lockout::default();
+        let old = Instant::now().checked_sub(FAIL_WINDOW + Duration::from_secs(1)).unwrap();
+        {
+            let mut f = l.failures.lock().unwrap();
+            for i in 0..=SWEEP_AT {
+                f.insert(format!("user:old-{i}"), vec![old]);
+            }
+        }
+        assert!(l.allowed("user:old-0"));
+        assert_eq!(l.failures.lock().unwrap().len(), SWEEP_AT);
+        l.failed("ip:new");
+        assert_eq!(l.failures.lock().unwrap().len(), 1);
+        assert!(l.allowed_n("ip:new", 2) && !l.allowed_n("ip:new", 1));
     }
 }
