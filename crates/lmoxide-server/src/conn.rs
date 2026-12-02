@@ -235,10 +235,33 @@ mod tests {
         assert!(e.to_string().contains("without authenticating"), "{e}");
     }
 
+    /// A login (a few RPCs, then authenticated) goes through as before, and once authenticated
+    /// a connection has neither the frame limit nor the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn logged_in_connections_are_not_limited() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_sock = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (sock, peer) = listener.accept().await.unwrap();
+        let (mut conn, mut client) = (Conn::new(sock, peer), Conn::new(client_sock, listener.local_addr().unwrap()));
+        for _ in 0..3 {
+            client.send(Endpoint::UniverseAgent, 1, Bytes::from_static(b"login")).await.unwrap();
+            assert_eq!(conn.recv().await.unwrap().unwrap().args, Bytes::from_static(b"login"));
+        }
+        conn.authenticated = true;
+        tokio::time::advance(AUTH_TIMEOUT * 2).await;
+        for _ in 0..MAX_PRE_AUTH_FRAMES * 2 {
+            client.send(Endpoint::UniverseAgent, 1, Bytes::new()).await.unwrap();
+            assert!(conn.recv().await.unwrap().is_some());
+        }
+    }
+
     #[test]
     fn log_heads_are_short() {
         assert_eq!(hex_head(&[0xab; 1000]).len(), 2 * LOGGED_BYTES);
         assert_eq!(text_head(&"é".repeat(1000)).chars().count(), LOGGED_BYTES);
         assert_eq!(text_head("short"), "short");
+        // short ones are logged whole
+        assert_eq!(hex_head(&[0xab, 0xcd]), "abcd");
+        assert_eq!(text_head(&"x".repeat(LOGGED_BYTES)).len(), LOGGED_BYTES);
     }
 }
