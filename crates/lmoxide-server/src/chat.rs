@@ -134,7 +134,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
                 match cmd.to_ascii_uppercase().as_str() {
                     "PASS" => {
                         let cookie: u32 = rest.trim_start_matches(':').trim().parse().unwrap_or(0);
-                        let logged_in = chat_login(cookie, peer.ip());
+                        let logged_in = chat_login(cookie, peer.ip(), login_deadline).await;
                         // chat is addressed to characters: the one the account plays
                         login = logged_in;
                         account = logged_in.map(crate::sessions::character_of);
@@ -238,34 +238,67 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The account whose cookie a `PASS` presents, from the address its game login came from.
-/// Refused cookies count as failures of the address (as on the territory and game ports), so
-/// cookies can't be guessed here faster than there.
-fn chat_login(cookie: u32, peer: std::net::IpAddr) -> Option<u32> {
+/// The account whose cookie a `PASS` presents, from the address its game login came from or
+/// the one the territory or game port last accepted the cookie from (a reconnect after the
+/// player's address changed). Refused cookies count as failures of the address (as on the
+/// territory and game ports), so cookies can't be guessed here faster than there.
+///
+/// A valid cookie from an address not seen yet waits (until `deadline`) for the territory or
+/// game port to accept it from there: after the player's address changes, the client's chat
+/// reconnects at once, a few seconds before the player answers "relocate to a new server?"
+/// (LoginFromCrash), and it doesn't try again if refused.
+async fn chat_login(cookie: u32, peer: std::net::IpAddr, deadline: tokio::time::Instant) -> Option<u32> {
     let ip_key = format!("ip:{peer}");
     if !crate::security::allowed(&ip_key) {
         warn!("chat login refused: too many failures from this address");
         return None;
     }
     let db = crate::state::db();
-    let account = crate::state::or_log(db.game_session(cookie), "session", None);
-    // the cookie goes to the address that logged in (universe.rs records it)
-    let login_ip = account.and_then(|a| crate::state::or_log(db.account(a), "account", None)).and_then(|a| a.last_login_ip);
-    let account = account.filter(|_| same_client(login_ip.as_deref(), peer));
-    if account.is_none() {
+    let Some(account) = crate::state::or_log(db.game_session(cookie), "session", None) else {
         crate::security::failed(&ip_key);
+        return None;
+    };
+    // the cookie goes to the address that logged in (universe.rs records it), or to where the
+    // client took it to the territory or game server since
+    let login_ip = crate::state::or_log(db.account(account), "account", None).and_then(|a| a.last_login_ip);
+    if same_client(login_ip.as_deref(), peer) {
+        return Some(account);
     }
-    account
+    let mut waited = false;
+    loop {
+        let changed = crate::sessions::cookie_accepted_changed();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if crate::sessions::cookie_accepted_from(account, cookie).is_some_and(|ip| same_network(ip, peer)) {
+            if waited {
+                info!(account, "chat login: the cookie was accepted from this address meanwhile");
+            }
+            return Some(account);
+        }
+        if !waited {
+            info!(account, "chat login: waiting for the territory or game server to accept the cookie from this address");
+            waited = true;
+        }
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            crate::security::failed(&ip_key);
+            return None;
+        }
+    }
 }
 
 /// Whether `peer` is the address a game login came from (`login_ip`; any if none is recorded).
-/// IPv6 addresses match within their /64, where privacy addresses change.
 fn same_client(login_ip: Option<&str>, peer: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    let Some(login) = login_ip.and_then(|ip| ip.parse::<IpAddr>().ok()) else {
+    let Some(login) = login_ip.and_then(|ip| ip.parse::<std::net::IpAddr>().ok()) else {
         return login_ip.is_none();
     };
-    match (login.to_canonical(), peer.to_canonical()) {
+    same_network(login, peer)
+}
+
+/// Whether `a` and `b` are the same client's address: equal, or for IPv6 in the same /64, where
+/// privacy addresses change.
+fn same_network(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match (a.to_canonical(), b.to_canonical()) {
         (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
         (a, b) => a == b,
     }
@@ -540,8 +573,8 @@ mod tests {
         assert!(!same_client(Some("garbage"), ip("198.51.100.7")));
     }
 
-    #[test]
-    fn chat_cookies_are_bound_to_the_login_address_and_throttled() {
+    #[tokio::test(start_paused = true)]
+    async fn chat_cookies_are_bound_to_the_login_address_and_throttled() {
         crate::state::init_for_tests();
         let db = crate::state::db();
         let a = db.create_account("chat-cookie-owner", Some("password1"), 0).unwrap();
@@ -549,29 +582,105 @@ mod tests {
         let cookie = db.create_game_session(a.id, 60).unwrap();
         let home: std::net::IpAddr = "198.51.100.20".parse().unwrap();
         let other: std::net::IpAddr = "203.0.113.20".parse().unwrap();
-        assert_eq!(chat_login(cookie, home), Some(a.id));
+        assert_eq!(chat_login(cookie, home, soon()).await, Some(a.id));
         // the right cookie from another address is refused, and counts as a failure
-        assert_eq!(chat_login(cookie, other), None);
+        assert_eq!(chat_login(cookie, other, soon()).await, None);
         // guesses lock the address out, after which even a valid cookie is refused
         let guesser: std::net::IpAddr = "203.0.113.21".parse().unwrap();
         db.record_login(a.id, "203.0.113.21").unwrap();
         for n in 0..10u32 {
-            assert_eq!(chat_login(cookie.wrapping_add(n + 1).max(1), guesser), None);
+            assert_eq!(chat_login(cookie.wrapping_add(n + 1).max(1), guesser, soon()).await, None);
         }
-        assert_eq!(chat_login(cookie, guesser), None);
+        assert_eq!(chat_login(cookie, guesser, soon()).await, None);
         // the usual reconnect: a stale cookie or two, then the current one, from the login address
         let b = db.create_account("chat-cookie-retry", Some("password1"), 0).unwrap();
         db.record_login(b.id, "198.51.100.30").unwrap();
         let fresh = db.create_game_session(b.id, 60).unwrap();
         let from: std::net::IpAddr = "198.51.100.30".parse().unwrap();
         for stale in [0, fresh.wrapping_add(1).max(1)] {
-            assert_eq!(chat_login(stale, from), None);
+            assert_eq!(chat_login(stale, from, soon()).await, None);
         }
-        assert_eq!(chat_login(fresh, from), Some(b.id));
+        assert_eq!(chat_login(fresh, from, soon()).await, Some(b.id));
         // an account with no recorded login address (none yet) isn't bound to one
         let c = db.create_account("chat-cookie-noip", Some("password1"), 0).unwrap();
         let cookie = db.create_game_session(c.id, 60).unwrap();
-        assert_eq!(chat_login(cookie, "198.51.100.31".parse().unwrap()), Some(c.id));
+        assert_eq!(chat_login(cookie, "198.51.100.31".parse().unwrap(), soon()).await, Some(c.id));
+    }
+
+    /// A player whose address changed reconnects without restarting the client: once the
+    /// territory (LoginFromCrash) or game port accepts the cookie from the new address, chat
+    /// takes it from there too. Only that cookie, only from that address.
+    /// A chat login's deadline in the tests (time is paused: a refusal returns at once).
+    fn soon() -> tokio::time::Instant {
+        tokio::time::Instant::now() + LOGIN_TIMEOUT
+    }
+
+    /// The client's chat reconnects from its new address a few seconds before the player
+    /// answers "relocate" (LoginFromCrash): the login waits for the territory to accept the
+    /// cookie from there, then goes through; with no reconnect it's refused at the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn chat_waits_for_the_reconnect_from_a_new_address() {
+        crate::state::init_for_tests();
+        let db = crate::state::db();
+        let a = db.create_account("chat-cookie-early", Some("password1"), 0).unwrap();
+        db.record_login(a.id, "198.51.100.70").unwrap();
+        let cookie = db.create_game_session(a.id, 60).unwrap();
+        let moved: std::net::IpAddr = "203.0.113.70".parse().unwrap();
+        let started = tokio::time::Instant::now();
+        let login = tokio::spawn(chat_login(cookie, moved, soon()));
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(!login.is_finished(), "waits");
+        // (another account's reconnect doesn't let it through)
+        crate::sessions::cookie_accepted(a.id.wrapping_add(1), cookie, moved);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(!login.is_finished());
+        crate::sessions::cookie_accepted(a.id, cookie, moved);
+        assert_eq!(login.await.unwrap(), Some(a.id));
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        // nobody reconnects from there: refused at the deadline, not before
+        let b = db.create_account("chat-cookie-never", Some("password1"), 0).unwrap();
+        db.record_login(b.id, "198.51.100.71").unwrap();
+        let cb = db.create_game_session(b.id, 60).unwrap();
+        let started = tokio::time::Instant::now();
+        assert_eq!(chat_login(cb, "203.0.113.71".parse().unwrap(), soon()).await, None);
+        assert!(started.elapsed() >= LOGIN_TIMEOUT);
+        // an invalid cookie is refused at once
+        let started = tokio::time::Instant::now();
+        assert_eq!(chat_login(0, "203.0.113.72".parse().unwrap(), soon()).await, None);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chat_follows_a_reconnect_from_a_new_address() {
+        crate::state::init_for_tests();
+        let db = crate::state::db();
+        let a = db.create_account("chat-cookie-moved", Some("password1"), 0).unwrap();
+        db.record_login(a.id, "198.51.100.60").unwrap();
+        let cookie = db.create_game_session(a.id, 60).unwrap();
+        let (home, moved, stranger): (std::net::IpAddr, std::net::IpAddr, std::net::IpAddr) =
+            ("198.51.100.60".parse().unwrap(), "203.0.113.60".parse().unwrap(), "203.0.113.61".parse().unwrap());
+        // before the reconnect: refused from the new address
+        assert_eq!(chat_login(cookie, moved, soon()).await, None);
+        // the territory accepted it from there (LoginFromCrash)
+        crate::sessions::cookie_accepted(a.id, cookie, moved);
+        assert_eq!(chat_login(cookie, moved, soon()).await, Some(a.id));
+        // the login address still works, another address doesn't
+        assert_eq!(chat_login(cookie, home, soon()).await, Some(a.id));
+        assert_eq!(chat_login(cookie, stranger, soon()).await, None);
+        // an address that only ever had another (stale) cookie accepted doesn't count
+        let b = db.create_account("chat-cookie-stale", Some("password1"), 0).unwrap();
+        db.record_login(b.id, "198.51.100.63").unwrap();
+        let current = db.create_game_session(b.id, 60).unwrap();
+        let elsewhere: std::net::IpAddr = "203.0.113.63".parse().unwrap();
+        crate::sessions::cookie_accepted(b.id, current.wrapping_add(1).max(1), elsewhere);
+        assert_eq!(chat_login(current, elsewhere, soon()).await, None);
+        // IPv6: the accepted address's /64
+        let v6 = db.create_account("chat-cookie-moved-v6", Some("password1"), 0).unwrap();
+        db.record_login(v6.id, "198.51.100.62").unwrap();
+        let c6 = db.create_game_session(v6.id, 60).unwrap();
+        crate::sessions::cookie_accepted(v6.id, c6, "2001:db8:5:6::1".parse().unwrap());
+        assert_eq!(chat_login(c6, "2001:db8:5:6:abcd::2".parse().unwrap(), soon()).await, Some(v6.id));
+        assert_eq!(chat_login(c6, "2001:db8:5:7::1".parse().unwrap(), soon()).await, None);
     }
 
     #[test]

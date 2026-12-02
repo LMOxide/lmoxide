@@ -440,8 +440,9 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 }
                 character = claimed;
                 conn.authenticated = true;
-                // (chat finds the character by the account)
+                // (chat finds the character by the account, and takes the cookie from here too)
                 crate::sessions::set_character(account.id, character);
+                crate::sessions::cookie_accepted(account.id, cookie, conn.peer.ip());
                 gm_level = account.gm_level.max(cfg.default_gm_level);
                 login = (account.id, cookie);
                 me = saved;
