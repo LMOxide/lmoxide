@@ -16,6 +16,8 @@ mod friends_tests;
 mod name_tests;
 #[cfg(test)]
 mod login_tests;
+#[cfg(test)]
+mod passthrough_tests;
 mod routes;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};

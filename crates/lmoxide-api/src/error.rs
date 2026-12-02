@@ -49,6 +49,10 @@ impl ApiError {
         Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "too many requests, slow down")
     }
     pub fn game_server(e: lmoxide_control::Error) -> Self {
+        if let lmoxide_control::Error::BadPath(path) = &e {
+            tracing::warn!(%path, "pass-through path refused");
+            return Self::new(StatusCode::BAD_REQUEST, "bad_path", "path not allowed");
+        }
         tracing::warn!("control interface: {e}");
         Self::new(StatusCode::BAD_GATEWAY, "game_server_unavailable", "the game server can't be reached")
     }
