@@ -22,6 +22,16 @@ use crate::{
     routes::{Account, CreatedApiKey, Registration, Session, account_dto, api_key, new_session, session_ttl},
 };
 
+/// Whether the discord scope may set or act as GM level `level` (`--discord-max-gm-level`): its
+/// key would otherwise be as good as an admin key.
+fn discord_may_touch(state: &AppState, level: u32) -> ApiResult<()> {
+    if level > state.cfg.discord_max_gm_level() {
+        Err(ApiError::new(StatusCode::FORBIDDEN, "gm_level_too_high", "the discord scope can't give or act as this GM level"))
+    } else {
+        Ok(())
+    }
+}
+
 /// How long a one-time code lasts.
 const CODE_TTL_SECS: i64 = 600;
 /// The name of the keys made for linked accounts.
@@ -161,8 +171,11 @@ async fn update_link(
 ) -> ApiResult<Json<DiscordLink>> {
     auth.require(Scope::Discord)?;
     checked_id(&discord_id)?;
+    discord_may_touch(&state, c.gm_level)?;
+    let st = state.clone();
     blocking(&state, move |db| {
         let a = db.account_by_discord(&discord_id)?.ok_or_else(|| ApiError::not_found("Discord link"))?;
+        discord_may_touch(&st, a.gm_level)?;
         if a.gm_level != c.gm_level {
             db.set_gm_level(a.id, c.gm_level)?;
             db.audit_account(&auth.actor, "account-gm", &a, Some(&c.gm_level.to_string()))?;
@@ -198,8 +211,10 @@ async fn link_api_key(
 ) -> ApiResult<(StatusCode, Json<CreatedApiKey>)> {
     auth.require(Scope::Discord)?;
     checked_id(&discord_id)?;
+    let st = state.clone();
     let created = blocking(&state, move |db| {
         let a = db.account_by_discord(&discord_id)?.ok_or_else(|| ApiError::not_found("Discord link"))?;
+        discord_may_touch(&st, a.gm_level)?;
         let (key, secret) = db.create_account_key(a.id, ACCOUNT_KEY_NAME)?;
         db.audit_account(&auth.actor, "api-key-create", &a, Some(&format!("account key {}", key.name)))?;
         Ok(CreatedApiKey { key: api_key(key), secret })
@@ -222,6 +237,7 @@ async fn register(
         return Err(ApiError::new(StatusCode::FORBIDDEN, "registration_closed", "registration is closed"));
     }
     checked_id(&r.discord_id)?;
+    discord_may_touch(&state, r.gm_level)?;
     let created = blocking(&state, move |db| {
         if db.account_by_discord(&r.discord_id)?.is_some() {
             return Err(ApiError::conflict("this Discord account is already linked to a game account"));
@@ -249,8 +265,14 @@ async fn register(
 async fn create_code(State(state): State<Arc<AppState>>, auth: Auth, Json(n): Json<NewCode>) -> ApiResult<(StatusCode, Json<DiscordCode>)> {
     auth.require(Scope::Discord)?;
     checked_id(&n.discord_id)?;
+    let st = state.clone();
     let code = blocking(&state, move |db| {
-        let linked = db.account_by_discord(&n.discord_id)?.is_some();
+        let account = db.account_by_discord(&n.discord_id)?;
+        // a sign-in code may set a new password: not for accounts above the scope's level
+        if let (Some(a), CodePurposeDto::Login) = (&account, &n.purpose) {
+            discord_may_touch(&st, a.gm_level)?;
+        }
+        let linked = account.is_some();
         let purpose = match n.purpose {
             CodePurposeDto::Link if linked => {
                 return Err(ApiError::conflict("this Discord account is already linked to a game account"));
