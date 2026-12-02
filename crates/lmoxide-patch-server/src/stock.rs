@@ -856,6 +856,42 @@ mod tests {
         }
     }
 
+    /// `/patch/` serves client files as before, but not those `--exclude` leaves out of the
+    /// manifests (the defaults, or the operator's own list).
+    #[tokio::test]
+    async fn patch_route_refuses_excluded_files() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+        for f in ["Data/x.bin", "ClientLog.txt", "LocalConfig.xml", "notes.secret"] {
+            std::fs::write(root.join(f), f.as_bytes()).unwrap();
+        }
+        let status = |app: &Arc<App>, rel: &str| {
+            let app = app.clone();
+            let rel = rel.to_string();
+            async move { patch_file(State(app), Path(rel)).await.status() }
+        };
+        let app = |extra: &[&str]| {
+            let args = ["x", "--client-dir", root.to_str().unwrap()].into_iter().chain(extra.iter().copied());
+            let cfg = Arc::new(Config::try_parse_from(args).unwrap());
+            Arc::new(App::new(cfg, lmoxide_patch::manifest::generate_signing_key(), None))
+        };
+        let defaults = app(&[]);
+        for ok in ["Data/x.bin", "lmo_live/data/X.BIN", "notes.secret"] {
+            assert_eq!(status(&defaults, ok).await, StatusCode::OK, "{ok}");
+        }
+        for excluded in ["ClientLog.txt", "lmo_live/clientlog.txt", "LocalConfig.xml"] {
+            assert_eq!(status(&defaults, excluded).await, StatusCode::NOT_FOUND, "{excluded}");
+        }
+        assert_eq!(status(&defaults, "Data/missing.bin").await, StatusCode::NOT_FOUND);
+        // the operator's list replaces the defaults
+        let own = app(&["--exclude", "*.secret"]);
+        assert_eq!(status(&own, "notes.secret").await, StatusCode::NOT_FOUND);
+        assert_eq!(status(&own, "ClientLog.txt").await, StatusCode::OK);
+        assert_eq!(status(&own, "Data/x.bin").await, StatusCode::OK);
+    }
+
     #[test]
     fn resolve_ci_stays_inside() {
         let dir = tempfile::tempdir().unwrap();
