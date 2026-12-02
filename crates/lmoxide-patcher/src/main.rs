@@ -407,3 +407,18 @@ impl Bars {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_downgrade_is_off_unless_asked() {
+        let args = |extra: &[&str]| match Cli::try_parse_from(["lmoxide-patcher", "install", "--server", "http://h:8080"].iter().chain(extra)).unwrap().cmd {
+            Cmd::Install(a) => a,
+            _ => unreachable!(),
+        };
+        assert!(!args(&[]).allow_downgrade);
+        assert!(args(&["--allow-downgrade"]).allow_downgrade);
+    }
+}

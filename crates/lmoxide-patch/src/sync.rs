@@ -644,6 +644,25 @@ mod tests {
         assert!(!older_than_installed(dir.path(), &at(101)));
     }
 
+    /// Only a manifest the install itself trusts counts: a damaged one, or one signed by a key
+    /// no longer trusted (a server changed with `--trust`), never blocks an update.
+    #[test]
+    fn unreadable_installed_manifests_dont_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old_key, new_key) = (crate::manifest::generate_signing_key(), crate::manifest::generate_signing_key());
+        let at = |t: u64| Manifest { generated_at: t, ..manifest(&[("a", b"a", false)], &[]) };
+        let signed = SignedManifest::sign(&at(100), &old_key).unwrap();
+        crate::client::Trust::FirstUse.verify(dir.path(), &signed, at(100).platform).unwrap();
+        save_manifest(dir.path(), &signed).unwrap();
+        assert!(older_than_installed(dir.path(), &at(50)));
+        // another server's key now trusted: its older manifest is no rollback of this one
+        crate::client::Trust::Key(new_key.verifying_key()).verify(dir.path(), &SignedManifest::sign(&at(50), &new_key).unwrap(), at(50).platform).unwrap();
+        assert!(!older_than_installed(dir.path(), &at(50)));
+        // damaged
+        fs::write(manifest_path(dir.path()), b"{not json").unwrap();
+        assert!(!older_than_installed(dir.path(), &at(50)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_symlinked_dirs() {
