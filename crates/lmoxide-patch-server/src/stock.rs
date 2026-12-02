@@ -888,6 +888,36 @@ mod tests {
         assert!(!dir.path().join("rdb/missing").exists());
     }
 
+    /// A working upstream is still used: a file it has is fetched once, cached and served from
+    /// the cache after; one it lacks is asked once per MISS_TTL.
+    #[tokio::test]
+    async fn upstream_files_are_fetched_and_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let upstream = axum::Router::new().route(
+            "/rdb/full/{hash}",
+            axum::routing::get(move |Path(hash): Path<String>| {
+                h.fetch_add(1, Ordering::SeqCst);
+                async move { if hash == "abc" { (StatusCode::OK, b"from upstream".to_vec()) } else { (StatusCode::NOT_FOUND, Vec::new()) } }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let u = Upstream::new(&format!("http://{addr}/"), dir.path().to_path_buf()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(u.get("rdb/full/abc").await.as_deref(), Some(&b"from upstream"[..]));
+        }
+        assert_eq!(std::fs::read(dir.path().join("rdb/full/abc")).unwrap(), b"from upstream");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the second time from the cache");
+        for _ in 0..2 {
+            assert_eq!(u.get("rdb/full/def").await, None);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "a miss isn't asked again");
+    }
+
     #[test]
     fn ioz1_size_is_capped() {
         let mut packed = b"IOz1".to_vec();
