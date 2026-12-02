@@ -786,6 +786,83 @@ mod tests {
         assert_ne!(decode_with(&b, &code_with(&a, id)), Some(id));
     }
 
+    #[test]
+    fn friend_code_key_parsing() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8 * 7);
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(parse_key(&hex), Some(key));
+        assert_eq!(parse_key(&hex.to_uppercase()), Some(key));
+        for bad in ["", "00", &hex[1..], format!("{hex}00").as_str(), hex.replacen('0', "g", 1).as_str(), "é".repeat(32).as_str()] {
+            assert_eq!(parse_key(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The whole exchange still works with keyed codes: a character asks for its code, another
+    /// enters it and becomes its friend. Codes made the old (unkeyed) way no longer find anyone.
+    #[test]
+    fn friend_code_adds_a_friend() {
+        crate::state::init_for_tests();
+        let db = crate::state::db();
+        let (a, b) = (db.create_account("fcode-a", None, 0).unwrap().id, db.create_account("fcode-b", None, 0).unwrap().id);
+        for (id, name) in [(a, "Code Giver"), (b, "Code Taker")] {
+            let c = crate::store::Character {
+                name: name.into(),
+                mode: "progression".into(),
+                playfield: 1200,
+                pos: [0.0; 3],
+                team: vec![],
+                stars: 0,
+                upgrades: Default::default(),
+                tokens: Default::default(),
+                xp: 0,
+                level: 0,
+                minifigure_levels: Default::default(),
+                purchased_upgrades: Default::default(),
+                tags: Default::default(),
+                counters: Default::default(),
+                defeats: Default::default(),
+                visits: Default::default(),
+                finds: Default::default(),
+                smashed: Default::default(),
+                collection: None,
+                quests: Default::default(),
+                story: Default::default(),
+                speed: 1.0,
+            };
+            db.save_character(id, id, &c).unwrap();
+        }
+        let (ta, mut ra) = tokio::sync::mpsc::unbounded_channel();
+        let (tb, mut rb) = tokio::sync::mpsc::unbounded_channel();
+        let _ga = login(a, "fcodea", Pf::main(1200), ta);
+        let _gb = login(b, "fcodeb", Pf::main(1200), tb);
+        drain(&mut ra);
+        drain(&mut rb);
+
+        my_friend_code(a);
+        let code = friend_code(a);
+        assert_eq!(drain(&mut ra), [(game_char_interface_project::REQUEST_MY_FRIEND_KEY_REPLY, Writer::new().string(&code).finish())]);
+        assert_eq!(friend_code(a), code, "a character's code stays the same");
+        let reply = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<world::Out>| {
+            drain(rx).into_iter().find(|m| m.0 == game_char_interface_project::REQUEST_ADD_FRIEND_WITH_KEY_REPLY).map(|m| m.1)
+        };
+        // an old-style code for the same character finds no one, nor does a's own code for a
+        let old = {
+            let v = (a ^ 0x2545_f491).wrapping_mul(0x9e37_79b1);
+            let bits = (u64::from(v) << 25) | u64::from(check(v));
+            let chars: Vec<u8> = (0..12).rev().map(|i| CODE_ALPHABET[((bits >> (5 * i)) & 31) as usize]).collect();
+            String::from_utf8(chars).unwrap()
+        };
+        add_friend_with_code(b, &old);
+        assert_eq!(reply(&mut rb), Some(Writer::new().u32(0).finish()));
+        add_friend_with_code(a, &code);
+        assert_eq!(reply(&mut ra), Some(Writer::new().u32(0).finish()));
+        // the real code: found, and the friendship is made at once
+        add_friend_with_code(b, &code.to_lowercase());
+        assert_eq!(reply(&mut rb), Some(Writer::new().u32(a).finish()));
+        add_friend(b, a);
+        assert!(friends_of(b).contains(&a) && friends_of(a).contains(&b));
+    }
+
     fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<world::Out>) -> Vec<(u32, Bytes)> {
         let mut out = Vec::new();
         while let Ok(world::Out::Rpc(_, m, args)) = rx.try_recv() {
