@@ -517,7 +517,8 @@ pub async fn login_page(RawQuery(q): RawQuery) -> Response {
 /// rejected. Nothing is filtered here.
 pub async fn chat_filter(Query(q): Query<HashMap<String, String>>) -> Response {
     let text = q.get("chat_message").cloned().unwrap_or_default();
-    info!(from = q.get("from_char").map(String::as_str).unwrap_or(""), %text, "chat filter");
+    // every chat line passes here, tells included: not its text, and only at debug
+    debug!(from = q.get("from_char").map(String::as_str).unwrap_or(""), len = text.len(), "chat filter");
     let text = text.replace(['"', '\\'], "'");
     let body = format!(r#"{{"result":"0","filtered":"{text}","hash":"x"}}"#);
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
@@ -873,6 +874,45 @@ fn index_rdb(rdb: &std::path::Path) -> HashMap<String, PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the chat filter for `text` with logging at `level` captured; gives the response body
+    /// and the log.
+    fn filter_logged(level: tracing::Level, text: &str) -> (String, String) {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Buf::default();
+        let writer = log.clone();
+        let sub = tracing_subscriber::fmt().with_max_level(level).with_ansi(false).with_writer(move || writer.clone()).finish();
+        let q = HashMap::from([("chat_message".to_string(), text.to_string()), ("from_char".to_string(), "Grumpy Axe".to_string())]);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let body = tracing::subscriber::with_default(sub, || {
+            rt.block_on(async { axum::body::to_bytes(chat_filter(Query(q)).await.into_body(), usize::MAX).await.unwrap() })
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        (String::from_utf8(body.to_vec()).unwrap(), log)
+    }
+
+    /// Chat lines (tells too) are passed through unfiltered, and their text is never logged:
+    /// nothing at info, the sender and length only at debug.
+    #[test]
+    fn chat_filter_passes_text_and_logs_no_text() {
+        let (body, log) = filter_logged(tracing::Level::INFO, "meet me at \"the\" spot");
+        assert_eq!(body, r#"{"result":"0","filtered":"meet me at 'the' spot","hash":"x"}"#);
+        assert_eq!(log, "");
+        let (body, log) = filter_logged(tracing::Level::DEBUG, "secret tell text");
+        assert_eq!(body, r#"{"result":"0","filtered":"secret tell text","hash":"x"}"#);
+        assert!(log.contains("chat filter") && log.contains("Grumpy Axe") && log.contains("len=16"), "{log}");
+        assert!(!log.contains("secret"), "{log}");
+    }
 
     #[test]
     fn upstream_paths_are_plain() {

@@ -55,6 +55,10 @@ Everything on the HTTP side shares the one host name (`docker/Caddyfile`):
 Both UIs call the API at `/api` on their own origin, so there is no CORS to set up. Players
 point their patcher at `https://lmo.example.org` (or `http://`).
 
+The client sends every chat line it is about to send, tells included, to `/rest/chat_filter`
+with the text in the query string. The patch server logs only its length (at debug); keep that
+path out of a proxy's access log too, or log it without the query string.
+
 ## First start
 
 1. Get the compose files. Clone the repository, or download `docker-compose.yml`, `docker/` and
