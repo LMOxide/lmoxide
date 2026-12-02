@@ -94,11 +94,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
             (Some(Endpoint::PlayerAgent), agent::CLIENT_REPLY_KEEP_COOKIE) => {}
             (Some(Endpoint::PlayerAgent), agent::CREATE_CHARACTER_WITH_DATA) => {
                 let dim = r.u32()?;
-                let n = r.container_len()?;
-                let mut data = Vec::with_capacity(n);
-                for _ in 0..n {
-                    data.push((r.string()?, r.string()?));
-                }
+                let data = creation_data(&mut r)?;
                 let (region, age, gender) = (r.u16()?, r.u16()?, r.u16()?);
                 let igr = r.string()?;
                 let (user_type, service_type) = (r.u32()?, r.u32()?);
@@ -328,6 +324,21 @@ fn dimension_list() -> bytes::Bytes {
 /// `ID32` type of characters (the client's character-list code uses 50000).
 pub const CHARACTER_TYPE: u32 = 50000;
 
+/// Most key/value pairs accepted in `CreateCharacterWithData`.
+const MAX_CREATION_DATA: usize = 256;
+
+/// `CreateCharacterWithData`'s key/value pairs. The count is the client's: at most what the
+/// creation screen sends, refused before anything is allocated for it.
+fn creation_data(r: &mut Reader) -> anyhow::Result<Vec<(String, String)>> {
+    let n = r.container_len()?;
+    anyhow::ensure!(n <= MAX_CREATION_DATA, "CreateCharacterWithData with {n} entries");
+    let mut data = Vec::with_capacity(n);
+    for _ in 0..n {
+        data.push((r.string()?, r.string()?));
+    }
+    Ok(data)
+}
+
 /// `LoginConnectReady(gameServerAddress, nCookie, cClientCharacterID, PlayfieldProxy)`
 /// (decoder 0x7bf400): string, u32, ID32, embedded `PlayfieldProxyData` protobuf.
 /// The playfield is the character's saved one (new characters: `--start-playfield`).
@@ -349,4 +360,23 @@ fn login_connect_ready(cfg: &Config, character: Id32, cookie: u32) -> bytes::Byt
         )
         .proto(&pf)
         .finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creation_data_up_to_the_cap() {
+        let pairs = |n: usize| (0..n).fold(Writer::new().container_len(n), |w, i| w.string(&format!("k{i}")).string("v")).finish();
+        for n in [0, 3, MAX_CREATION_DATA] {
+            let data = creation_data(&mut Reader::new(&pairs(n))).unwrap();
+            assert_eq!(data.len(), n);
+        }
+        assert_eq!(creation_data(&mut Reader::new(&pairs(2))).unwrap(), [("k0".to_string(), "v".to_string()), ("k1".to_string(), "v".to_string())]);
+        // a huge count is refused before anything is read or allocated
+        let huge = Writer::new().container_len(1_000_000).finish();
+        assert!(creation_data(&mut Reader::new(&huge)).is_err());
+        assert!(creation_data(&mut Reader::new(&pairs(MAX_CREATION_DATA + 1))).is_err());
+    }
 }
