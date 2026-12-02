@@ -14,7 +14,10 @@ world editor (survey server, docs/SURVEY.md)
   contrib/<editor>/<name>      as many branches per editor as they like, in that checkout; a
                                commit per Commit, authored as the editor (Content-Author:;
                                Committed-By: when someone committed for them); downloadable as
-                               patches or a git bundle; reset or deleted by their editor
+                               patches or a git bundle; reset or deleted by their editor.
+                               <editor>: the username in lower case, characters other than
+                               a-z 0-9 _ - as +<hex> (bob.smith: bob+2esmith), so no two
+                               editors share branches
         │ merge the branch (web UI, admin)   reject: "changes asked for", with the reason,
         ▼                                    until the editor commits to it again
   var/content-work main        one commit with the branch's records as it has them, authored as

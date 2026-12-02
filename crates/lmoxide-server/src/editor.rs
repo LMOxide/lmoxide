@@ -297,7 +297,7 @@ pub(crate) fn reject_branch(ed: &mut Editor, branch: &str, by: &str, reason: Opt
 /// Resets (or deletes) one of `by`'s own branches; the working copy's records still as the
 /// branch had them go back to main's. The branch as it was and how many records went back.
 pub(crate) fn reset_branch(ed: &mut Editor, branch: &str, by: &str, delete: bool) -> Result<(contrib::Branch, usize), ReviewError> {
-    if contrib::owner_of(branch) != Some(lmoxide_content::slug(by).as_str()) {
+    if contrib::owner_of(branch) != Some(contrib::owner_key(by).as_str()) {
         return Err(ReviewError::Refused(format!("{branch} isn't yours")));
     }
     let b = contrib::reset(ed.work.dir(), branch, by, delete, now())?;

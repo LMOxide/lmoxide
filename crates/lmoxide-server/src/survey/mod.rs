@@ -2566,7 +2566,7 @@ struct BranchesQuery {
 async fn branches(headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<BranchesQuery>) -> R<Vec<contrib::Branch>> {
     let author = q.author.filter(|a| !a.is_empty()).unwrap_or_else(|| author_of(&headers));
     let all = crate::editor::review(crate::editor::branches).await?;
-    let owner = lmoxide_content::slug(&author);
+    let owner = contrib::owner_key(&author);
     Ok(Json(all.into_iter().filter(|b| author == "*" || contrib::owner_of(&b.branch) == Some(owner.as_str())).collect()))
 }
 

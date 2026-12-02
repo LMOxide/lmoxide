@@ -20,9 +20,30 @@ use crate::work::{Key, Work};
 /// Where merged, reset and deleted branches' commits are kept (for the lists).
 const HISTORY: &str = "refs/contrib-history/";
 
-/// A contributor's branch: `contrib/<slug of their name>/<slug of the branch's name>`.
+/// A contributor's branch: `contrib/<owner_key of their name>/<slug of the branch's name>`.
 pub fn branch_of(author: &str, name: &str) -> String {
-    format!("contrib/{}/{}", crate::slug(author), crate::slug(name))
+    format!("contrib/{}/{}", owner_key(author), crate::slug(name))
+}
+
+/// The editor's part of their branches' names: their name in lower case (usernames are unique
+/// ignoring case), with every character but `a-z`, `0-9`, `_` and `-` written `+<hex>` (`+2e`
+/// for `.`). Different names always give different keys, so one editor's branches are never
+/// another's: a slug would make `bob.smith`, `bob_smith` and `Bob-Smith` all `bob-smith`, each
+/// able to reset or delete the others' branches. `+` is valid in a git ref and never in a
+/// username.
+pub fn owner_key(author: &str) -> String {
+    let mut out = String::new();
+    for c in author.to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' {
+            out.push(c);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("+{b:02x}"));
+            }
+        }
+    }
+    if out.is_empty() { "+".into() } else { out }
 }
 
 /// The editor's part of a branch's name (`contrib/<editor>/<name>`).
@@ -32,7 +53,7 @@ pub fn owner_of(branch: &str) -> Option<&str> {
 
 /// The address a contributor's commits carry (`Content-Author:`).
 fn email_of(author: &str) -> String {
-    format!("{}@users.noreply.lmoxide", crate::slug(author))
+    format!("{}@users.noreply.lmoxide", owner_key(author))
 }
 
 /// `git` with extra environment (author and committer).
@@ -340,7 +361,7 @@ pub fn get(dir: &Path, branch: &str) -> anyhow::Result<Option<Branch>> {
 pub fn committed(dir: &Path, author: &str) -> BTreeMap<Key, Vec<Option<Value>>> {
     let mut out: BTreeMap<Key, Vec<Option<Value>>> = BTreeMap::new();
     let Some(head) = rev(dir, "HEAD") else { return out };
-    let prefix = format!("refs/heads/contrib/{}/", crate::slug(author));
+    let prefix = format!("refs/heads/contrib/{}/", owner_key(author));
     for tip in git(dir, &["for-each-ref", "--format=%(objectname)", &prefix]).unwrap_or_default().lines() {
         let Ok(base) = git(dir, &["merge-base", &head, tip]) else { continue };
         for r in net(dir, base.trim(), tip, &head) {
@@ -672,6 +693,26 @@ mod tests {
 
     fn lvl(v: &Option<Value>) -> u64 {
         v.as_ref().unwrap()["level"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn owner_keys_never_collide() {
+        let names = ["bob.smith", "bob_smith", "bob-smith", "bob--smith", "bobsmith", "bob+2esmith", "bob smith", "bøb", "", "+"];
+        let keys: std::collections::BTreeSet<String> = names.iter().map(|n| owner_key(n)).collect();
+        assert_eq!(keys.len(), names.len(), "{keys:?}");
+        // usernames are unique ignoring case, and so are their keys
+        assert_eq!(owner_key("Bob.Smith"), owner_key("bob.smith"));
+        assert_eq!(owner_key("bob.smith"), "bob+2esmith");
+        assert_eq!(branch_of("bob.smith", "Isle of Yarr"), "contrib/bob+2esmith/isle-of-yarr");
+        assert_eq!(owner_of(&branch_of("bob_smith", "x")), Some("bob_smith"));
+        // every key makes a valid branch name
+        let dir = std::env::temp_dir().join(format!("lmoxide-owner-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in names {
+            let b = branch_of(n, "work");
+            git(&dir, &["check-ref-format", "--branch", &b]).unwrap_or_else(|e| panic!("{b}: {e:#}"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
