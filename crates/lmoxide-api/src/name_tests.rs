@@ -159,3 +159,48 @@ async fn current_password_checks_are_throttled() {
     let body = json!({"current_password": "password1", "new_username": "renamed"});
     assert_eq!(api.call("POST", "/v1/me/username", Some(&session), Some(body)).await.0, StatusCode::TOO_MANY_REQUESTS);
 }
+
+/// The owner still changes their password with a few typos first; the change ends that
+/// account's keys and nothing else (other accounts' sessions, scope keys without an account).
+#[tokio::test]
+async fn password_change_still_works_and_ends_account_keys() {
+    let api = Api::new();
+    let (id, session) = api.account("changer", 0);
+    let (_, bystander) = api.account("bystander", 0);
+    let (_, account_key) = api.db.create_account_key(id, "discord-bot").unwrap();
+    let (_, shared_key) = api.db.create_api_key("shared-bot", lmoxide_db::Scope::Discord).unwrap();
+    for n in 0..3 {
+        let body = json!({"current_password": format!("typo-{n}-pw"), "new_password": "password2"});
+        assert_eq!(api.call("POST", "/v1/me/password", Some(&session), Some(body)).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let body = json!({"current_password": "password1", "new_password": "password2"});
+    assert_eq!(api.call("POST", "/v1/me/password", Some(&session), Some(body)).await.0, StatusCode::NO_CONTENT);
+    assert!(api.db.verify_password(id, "password2").unwrap());
+    assert!(api.db.authenticate_api_key(&account_key).unwrap().is_none());
+    assert!(api.db.authenticate_api_key(&shared_key).unwrap().is_some());
+    assert_eq!(api.call("GET", "/v1/me", Some(&bystander), None).await.0, StatusCode::OK);
+}
+
+/// A right password clears the count of wrong ones, and one account's guesses don't throttle
+/// another's.
+#[tokio::test]
+async fn current_password_throttle_is_per_account_and_forgiving() {
+    let api = Api::new();
+    let (_, session) = api.account("typist", 0);
+    let (_, other) = api.account("neighbour", 0);
+    let wrong = |n: u32| json!({"current_password": format!("wrong-{n}-pw"), "new_username": "typist2"});
+    for n in 0..9 {
+        assert_eq!(api.call("POST", "/v1/me/username", Some(&session), Some(wrong(n))).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let right = json!({"current_password": "password1", "new_username": "typist2"});
+    assert_eq!(api.call("POST", "/v1/me/username", Some(&session), Some(right)).await.0, StatusCode::OK);
+    for n in 0..9 {
+        assert_eq!(api.call("POST", "/v1/me/username", Some(&session), Some(wrong(n))).await.0, StatusCode::UNAUTHORIZED);
+    }
+    for n in 0..10 {
+        api.call("POST", "/v1/me/password", Some(&other), Some(json!({"current_password": format!("x-{n}-wrong"), "new_password": "password2"}))).await;
+    }
+    let body = json!({"current_password": "password1", "new_password": "password2"});
+    assert_eq!(api.call("POST", "/v1/me/password", Some(&other), Some(body)).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(api.call("GET", "/v1/me", Some(&session), None).await.0, StatusCode::OK);
+}
