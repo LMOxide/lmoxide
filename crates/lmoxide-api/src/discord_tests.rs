@@ -171,6 +171,51 @@ async fn discord_scope_stops_below_admin() {
     assert_eq!(api.call("POST", "/v1/discord/links/20/api-key", Some(&api.bot), None).await.0, StatusCode::CREATED);
 }
 
+/// Below the cap the bot works as before: players and staff up to level 3 get registered,
+/// promoted, demoted, keys and sign-in codes.
+#[tokio::test]
+async fn discord_scope_still_manages_players_and_staff() {
+    let api = Api::new(&["--registration", "discord"]);
+    assert_eq!(api.register("30", "mod", 3).await.0, StatusCode::CREATED);
+    assert_eq!(api.register("31", "player", 0).await.0, StatusCode::CREATED);
+    for level in [1, 3, 0] {
+        assert_eq!(api.call("PATCH", "/v1/discord/links/31", Some(&api.bot), Some(json!({"gm_level": level}))).await.0, StatusCode::OK);
+        assert_eq!(api.db.account_by_name("player").unwrap().unwrap().gm_level, level);
+    }
+    assert_eq!(api.call("PATCH", "/v1/discord/links/30", Some(&api.bot), Some(json!({"gm_level": 0}))).await.0, StatusCode::OK);
+    for id in ["30", "31"] {
+        assert_eq!(api.call("POST", &format!("/v1/discord/links/{id}/api-key"), Some(&api.bot), None).await.0, StatusCode::CREATED);
+        let login = json!({"discord_id": id, "purpose": "login"});
+        assert_eq!(api.call("POST", "/v1/discord/codes", Some(&api.bot), Some(login)).await.0, StatusCode::CREATED);
+    }
+    // a link code for an unlinked Discord account isn't about any account's level
+    let link = json!({"discord_id": "32", "purpose": "link"});
+    assert_eq!(api.call("POST", "/v1/discord/codes", Some(&api.bot), Some(link)).await.0, StatusCode::CREATED);
+    // listing links isn't capped
+    assert_eq!(api.call("GET", "/v1/discord/links", Some(&api.bot), None).await.0, StatusCode::OK);
+}
+
+/// `--discord-max-gm-level 4` (the admin level) keeps the old behaviour: the bot may make,
+/// change, key and sign in admins. A raised `--admin-gm-level` moves the default cap with it.
+#[tokio::test]
+async fn discord_max_gm_level_set_to_admin_keeps_old_behaviour() {
+    let api = Api::new(&["--registration", "discord", "--discord-max-gm-level", "4"]);
+    assert_eq!(api.register("40", "boss", 4).await.0, StatusCode::CREATED);
+    assert_eq!(api.register("41", "player", 0).await.0, StatusCode::CREATED);
+    assert_eq!(api.call("PATCH", "/v1/discord/links/41", Some(&api.bot), Some(json!({"gm_level": 4}))).await.0, StatusCode::OK);
+    assert_eq!(api.db.account_by_name("player").unwrap().unwrap().gm_level, 4);
+    assert_eq!(api.call("POST", "/v1/discord/links/40/api-key", Some(&api.bot), None).await.0, StatusCode::CREATED);
+    let login = json!({"discord_id": "40", "purpose": "login"});
+    assert_eq!(api.call("POST", "/v1/discord/codes", Some(&api.bot), Some(login)).await.0, StatusCode::CREATED);
+    assert_eq!(api.call("PATCH", "/v1/discord/links/40", Some(&api.bot), Some(json!({"gm_level": 0}))).await.0, StatusCode::OK);
+    // above even that: refused
+    assert_eq!(api.register("42", "god", 5).await.0, StatusCode::FORBIDDEN);
+
+    let api = Api::new(&["--registration", "discord", "--admin-gm-level", "9"]);
+    assert_eq!(api.register("50", "senior", 8).await.0, StatusCode::CREATED);
+    assert_eq!(api.register("51", "admin", 9).await.0, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn link_and_login_codes() {
     let api = Api::new(&[]);
