@@ -320,11 +320,11 @@ pub async fn start(cfg: Arc<Config>) -> anyhow::Result<(Router, std::fs::File)> 
     let lock = lock_data_dir(&cfg.data_dir)?;
     let signing = app::load_signing_key(&cfg.data_dir)?;
     info!(key = %public_key_hex(&signing.verifying_key()), "manifest signing key (patchers pin this)");
-    let upstream = cfg.upstream.as_ref().map(|base| stock::Upstream {
-        base: base.trim_end_matches('/').to_string(),
-        cache: cfg.cache_dir.clone().unwrap_or_else(|| cfg.data_dir.join("rdb-cache")),
-        client: reqwest::Client::new(),
-    });
+    let upstream = cfg
+        .upstream
+        .as_ref()
+        .map(|base| stock::Upstream::new(base, cfg.cache_dir.clone().unwrap_or_else(|| cfg.data_dir.join("rdb-cache"))))
+        .transpose()?;
     if let Some(u) = &upstream {
         info!(base = %u.base, cache = %u.cache.display(), "upstream fallback enabled");
     }
