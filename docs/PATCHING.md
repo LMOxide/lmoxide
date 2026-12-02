@@ -276,7 +276,8 @@ on the path could hand in their own key, which would also sign patcher updates: 
 `--trust <key>` with the key the operator publishes (the server logs it at startup).
 
 Options: `--platform windows|linux` (default: this OS), `--dir` (default `~/Games/LMO`),
-`--trust <key>` (pin the manifest key instead of trust-on-first-use), `--jobs N` (parallel
+`--trust <key>` (pin the manifest key instead of trust-on-first-use), `--allow-downgrade` (accept
+a manifest older than the installed one, which is otherwise refused), `--jobs N` (parallel
 downloads, default 4), `LMOXIDE_SERVER` instead of `--server`. `verify` exits 1 when the install
 differs (`--full` rehashes everything instead of trusting size+mtime).
 

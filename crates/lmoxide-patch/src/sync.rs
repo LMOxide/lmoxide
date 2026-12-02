@@ -210,6 +210,13 @@ pub fn load_manifest(dir: &Path) -> Result<Option<Manifest>> {
     signed.verify(&key).map(Some)
 }
 
+/// Whether `m` is older than the manifest installed in `dir` (its `generated_at`): an old,
+/// validly signed manifest replayed by someone on the network path would roll the install back
+/// (an old login key, old files). `false` without a readable installed manifest.
+pub fn older_than_installed(dir: &Path, m: &Manifest) -> bool {
+    load_manifest(dir).ok().flatten().is_some_and(|installed| m.generated_at < installed.generated_at)
+}
+
 #[cfg(unix)]
 fn is_executable(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -631,6 +638,39 @@ mod tests {
             assert!(matches!(safe_join(dir.path(), bad), Err(Error::UnsafePath(_))), "{bad:?}");
         }
         assert_eq!(safe_join(dir.path(), "Data/null.txt").unwrap(), dir.path().join("Data").join("null.txt"));
+    }
+
+    #[test]
+    fn older_manifests_are_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::manifest::generate_signing_key();
+        let at = |t: u64| Manifest { generated_at: t, ..manifest(&[("a", b"a", false)], &[]) };
+        assert!(!older_than_installed(dir.path(), &at(1)), "nothing installed");
+        let signed = SignedManifest::sign(&at(100), &key).unwrap();
+        crate::client::Trust::FirstUse.verify(dir.path(), &signed, at(100).platform).unwrap();
+        save_manifest(dir.path(), &signed).unwrap();
+        assert!(older_than_installed(dir.path(), &at(99)));
+        assert!(!older_than_installed(dir.path(), &at(100)));
+        assert!(!older_than_installed(dir.path(), &at(101)));
+    }
+
+    /// Only a manifest the install itself trusts counts: a damaged one, or one signed by a key
+    /// no longer trusted (a server changed with `--trust`), never blocks an update.
+    #[test]
+    fn unreadable_installed_manifests_dont_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old_key, new_key) = (crate::manifest::generate_signing_key(), crate::manifest::generate_signing_key());
+        let at = |t: u64| Manifest { generated_at: t, ..manifest(&[("a", b"a", false)], &[]) };
+        let signed = SignedManifest::sign(&at(100), &old_key).unwrap();
+        crate::client::Trust::FirstUse.verify(dir.path(), &signed, at(100).platform).unwrap();
+        save_manifest(dir.path(), &signed).unwrap();
+        assert!(older_than_installed(dir.path(), &at(50)));
+        // another server's key now trusted: its older manifest is no rollback of this one
+        crate::client::Trust::Key(new_key.verifying_key()).verify(dir.path(), &SignedManifest::sign(&at(50), &new_key).unwrap(), at(50).platform).unwrap();
+        assert!(!older_than_installed(dir.path(), &at(50)));
+        // damaged
+        fs::write(manifest_path(dir.path()), b"{not json").unwrap();
+        assert!(!older_than_installed(dir.path(), &at(50)));
     }
 
     #[cfg(unix)]

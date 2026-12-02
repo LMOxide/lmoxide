@@ -94,6 +94,10 @@ struct SyncArgs {
     /// `info`); default: the one installed last, else the server's default.
     #[arg(long)]
     mode: Option<String>,
+    /// Accept a manifest older than the installed one (normally refused: an old signed manifest
+    /// replayed on the way would roll the install back).
+    #[arg(long)]
+    allow_downgrade: bool,
 }
 
 impl SyncArgs {
@@ -289,6 +293,12 @@ async fn fetch(args: &SyncArgs, dir: &Path) -> anyhow::Result<(Client, SignedMan
     if first_use {
         eprintln!("trusting server key {} (stored in {})", signed.key, lmoxide_patch::client::trusted_key_path(dir).display());
     }
+    if !args.allow_downgrade && sync::older_than_installed(dir, &manifest) {
+        anyhow::bail!(
+            "the server's manifest is older than the installed one; if the server really went back to an older \
+             build, re-run with --allow-downgrade"
+        );
+    }
     if manifest.login_public_key.is_none() {
         eprintln!("warning: the server has no login key; the client is not patched for its login");
     }
@@ -397,5 +407,20 @@ impl Bars {
         if let Some(b) = self.0.lock().unwrap().take() {
             b.finish_and_clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_downgrade_is_off_unless_asked() {
+        let args = |extra: &[&str]| match Cli::try_parse_from(["lmoxide-patcher", "install", "--server", "http://h:8080"].iter().chain(extra)).unwrap().cmd {
+            Cmd::Install(a) => a,
+            _ => unreachable!(),
+        };
+        assert!(!args(&[]).allow_downgrade);
+        assert!(args(&["--allow-downgrade"]).allow_downgrade);
     }
 }
