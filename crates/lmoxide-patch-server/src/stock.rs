@@ -373,6 +373,10 @@ pub async fn patch_file(State(app): State<Arc<App>>, Path(path): Path<String>) -
         }
     }
     if let Some(p) = resolve_ci(dir, rel) {
+        if !servable(dir, &p, &app.exclude) {
+            warn!(%path, "patch file excluded from the manifests, not served");
+            return StatusCode::NOT_FOUND.into_response();
+        }
         return send_file(p).await;
     }
     if let Some(u) = &app.upstream
@@ -724,6 +728,15 @@ fn resolve_ci(root: &std::path::Path, rel: &str) -> Option<PathBuf> {
     cur.is_file().then_some(cur)
 }
 
+/// Whether `file` (found under `root` by [`resolve_ci`]) may be served: not matched by the
+/// manifests' `--exclude` patterns (logs, crash dumps, LocalConfig.xml, `.lmoxide/`), tested
+/// with its real name as the manifests are.
+fn servable(root: &std::path::Path, file: &std::path::Path, exclude: &globset::GlobSet) -> bool {
+    let Ok(rel) = file.strip_prefix(root) else { return false };
+    let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    !exclude.is_match(&rel)
+}
+
 /// Maps each `RDB/<type>/<HASH>.rdbres` file by its lower-case hash.
 fn index_rdb(rdb: &std::path::Path) -> HashMap<String, PathBuf> {
     let mut out = HashMap::new();
@@ -824,6 +837,59 @@ mod tests {
         assert!(xml.contains("http://h:1/banner/s15_de.jpg"));
         assert!(!xml.contains('{'));
         assert!(DEFAULT_BANNERS.contains("\n<Banners>\n"));
+    }
+
+    #[test]
+    fn excluded_files_are_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+        std::fs::create_dir_all(root.join(".lmoxide")).unwrap();
+        for f in ["ClientLog.txt", "Data/x.bin", "LocalConfig.xml", ".lmoxide/server-key", "crash.dmp"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        let exclude = crate::install::build_globset(&crate::DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let served = |rel: &str| resolve_ci(root, rel).is_some_and(|p| servable(root, &p, &exclude));
+        assert!(served("data/X.BIN"));
+        for rel in ["ClientLog.txt", "clientlog.TXT", "localconfig.xml", ".lmoxide/server-key", ".LMOXIDE/Server-Key", "Crash.dmp"] {
+            assert!(!served(rel), "{rel}");
+        }
+    }
+
+    /// `/patch/` serves client files as before, but not those `--exclude` leaves out of the
+    /// manifests (the defaults, or the operator's own list).
+    #[tokio::test]
+    async fn patch_route_refuses_excluded_files() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+        for f in ["Data/x.bin", "ClientLog.txt", "LocalConfig.xml", "notes.secret"] {
+            std::fs::write(root.join(f), f.as_bytes()).unwrap();
+        }
+        let status = |app: &Arc<App>, rel: &str| {
+            let app = app.clone();
+            let rel = rel.to_string();
+            async move { patch_file(State(app), Path(rel)).await.status() }
+        };
+        let app = |extra: &[&str]| {
+            let args = ["x", "--client-dir", root.to_str().unwrap()].into_iter().chain(extra.iter().copied());
+            let cfg = Arc::new(Config::try_parse_from(args).unwrap());
+            Arc::new(App::new(cfg, lmoxide_patch::manifest::generate_signing_key(), None))
+        };
+        let defaults = app(&[]);
+        for ok in ["Data/x.bin", "lmo_live/data/X.BIN", "notes.secret"] {
+            assert_eq!(status(&defaults, ok).await, StatusCode::OK, "{ok}");
+        }
+        for excluded in ["ClientLog.txt", "lmo_live/clientlog.txt", "LocalConfig.xml"] {
+            assert_eq!(status(&defaults, excluded).await, StatusCode::NOT_FOUND, "{excluded}");
+        }
+        assert_eq!(status(&defaults, "Data/missing.bin").await, StatusCode::NOT_FOUND);
+        // the operator's list replaces the defaults
+        let own = app(&["--exclude", "*.secret"]);
+        assert_eq!(status(&own, "notes.secret").await, StatusCode::NOT_FOUND);
+        assert_eq!(status(&own, "ClientLog.txt").await, StatusCode::OK);
+        assert_eq!(status(&own, "Data/x.bin").await, StatusCode::OK);
     }
 
     #[test]
