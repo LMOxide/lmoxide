@@ -220,11 +220,15 @@ pub fn start() {
         ambushes = DATA.values().map(|p| p.ambushes.len()).sum::<usize>(),
         "encounters"
     );
+    // each tick on its own: a panic in one (a bug, a race) ends that tick, not the clock
+    // that drives every arena, ambush and champion
     tokio::spawn(async {
         let mut every = tokio::time::interval(TICK);
         loop {
             every.tick().await;
-            tick();
+            if let Err(e) = tokio::task::spawn_blocking(tick).await {
+                tracing::error!("encounter tick failed: {e}");
+            }
         }
     });
 }
@@ -544,8 +548,12 @@ fn tick() {
             _ => None,
         };
         if let Some(next) = next {
-            let changed = std::mem::discriminant(&next) != std::mem::discriminant(&STATE.lock().unwrap().arenas[&(playfield, i)]);
-            STATE.lock().unwrap().arenas.insert((playfield, i), next);
+            let mut state = STATE.lock().unwrap();
+            // (dropped meanwhile with its copy: forget, on another task)
+            let Some(was) = state.arenas.get(&(playfield, i)) else { continue };
+            let changed = std::mem::discriminant(&next) != std::mem::discriminant(was);
+            state.arenas.insert((playfield, i), next);
+            drop(state);
             if changed {
                 set_doors(playfield, def);
             }
