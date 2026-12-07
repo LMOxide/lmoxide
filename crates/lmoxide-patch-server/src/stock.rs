@@ -604,6 +604,23 @@ fn is_funcom_banner(file: &str) -> bool {
         || (FUNCOM_BANNERS_ENGLISH.contains(&name) && lang == "en")
 }
 
+/// How long a banner request waits for another one's fetch.
+const BANNER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a banner the CDN didn't give isn't asked for again.
+const BANNER_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+static BANNER_MISSES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether the CDN didn't give `file` within [`BANNER_MISS_TTL`]. (Only allowlisted names get
+/// here, so the map stays small.)
+fn banner_missed(file: &str) -> bool {
+    BANNER_MISSES.lock().unwrap().get(file).is_some_and(|t| t.elapsed() < BANNER_MISS_TTL)
+}
+
+fn banner_miss(file: &str) {
+    BANNER_MISSES.lock().unwrap().insert(file.to_string(), std::time::Instant::now());
+}
+
 /// Funcom's banner `file` in `cache`, fetched from its CDN the first time.
 async fn funcom_banner(cache: &std::path::Path, file: &str) -> Option<PathBuf> {
     if !is_funcom_banner(file) {
@@ -613,15 +630,25 @@ async fn funcom_banner(cache: &std::path::Path, file: &str) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path);
     }
-    // one fetch at a time: the names are few, and each is fetched once
+    // a banner the CDN didn't give lately isn't asked again (each request would otherwise
+    // fetch, and wait for the others)
+    if banner_missed(file) {
+        return None;
+    }
+    // one fetch at a time, and a request doesn't wait long for it: banners are decoration
     static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = FETCHING.lock().await;
+    let Ok(_one) = tokio::time::timeout(BANNER_WAIT, FETCHING.lock()).await else { return None };
     if path.is_file() {
         return Some(path);
     }
+    if banner_missed(file) {
+        return None;
+    }
     let url = format!("{FUNCOM_BANNERS}{file}");
     let fetched = async {
-        let mut resp = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?.get(&url).send().await?;
+        // (no redirects: the CDN answers directly, and one could lead off HTTPS)
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
+        let mut resp = client.get(&url).send().await?;
         let ok = resp.status().is_success()
             && resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("image/"));
         if !ok {
@@ -641,10 +668,12 @@ async fn funcom_banner(cache: &std::path::Path, file: &str) -> Option<PathBuf> {
         Ok(Some(data)) => data,
         Ok(_) => {
             warn!(%url, "no such banner on Funcom's CDN");
+            banner_miss(file);
             return None;
         }
         Err(e) => {
             warn!(%url, "fetching banner: {e}");
+            banner_miss(file);
             return None;
         }
     };
@@ -910,6 +939,19 @@ fn index_rdb(rdb: &std::path::Path) -> HashMap<String, PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn banner_misses_are_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "welcome_en.jpg";
+        assert!(is_funcom_banner(file));
+        banner_miss(file);
+        // not fetched again (no network here): answered at once from the miss
+        let start = std::time::Instant::now();
+        assert_eq!(funcom_banner(dir.path(), file).await, None);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        BANNER_MISSES.lock().unwrap().remove(file);
+    }
 
     /// Runs the chat filter for `text` with logging at `level` captured; gives the response body
     /// and the log.
