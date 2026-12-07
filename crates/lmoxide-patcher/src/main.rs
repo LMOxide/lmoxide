@@ -165,7 +165,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("platforms:    {}", platforms.join(", "));
             println!("manifest key: {}", info.manifest_key);
             match &info.login_public_key {
-                Some(k) => println!("login key:    {}…{}", &k[..16], &k[k.len() - 16..]),
+                // (unverified server text: not sliced where a short or odd one would panic)
+                Some(k) => match (k.get(..16), k.get(k.len().saturating_sub(16)..)) {
+                    (Some(a), Some(b)) if k.len() > 32 => println!("login key:    {a}…{b}"),
+                    _ => println!("login key:    {k:?}"),
+                },
                 None => println!("login key:    none (binaries unpatched)"),
             }
             for (p, r) in &info.revisions {
