@@ -314,7 +314,7 @@ pub fn run_cli() -> anyhow::Result<()> {
 /// [`run_cli`] with these arguments (the first is the program name).
 pub fn run_cli_from(args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,lmoxide_server=debug".into()))
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse_from(args);
