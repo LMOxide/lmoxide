@@ -330,6 +330,10 @@ pub fn history(work: &Work, key: &Key, limit: usize) -> anyhow::Result<Vec<Commi
         let [hash, date, git_author, subject, author, approver] = f[..] else {
             continue;
         };
+        // only what git printed as a commit (a message can't forge one into a git argument)
+        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
         let at = |rev: &str| file_at(dir, rev, &file).and_then(|t| records_of(&t).remove(key));
         let (before, after) = (at(&format!("{hash}^")), at(hash));
         if before == after {

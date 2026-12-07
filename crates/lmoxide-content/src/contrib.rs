@@ -254,6 +254,10 @@ fn commits_of(dir: &Path, base: &str, tip: &str) -> Vec<BranchCommit> {
         .filter_map(|e| {
             let f: Vec<&str> = e.splitn(7, '\x1f').collect();
             let [hash, at, git_author, author, by, subject, body] = f[..] else { return None };
+            // (a record git didn't print as one: text forged inside a message)
+            if !is_hash(hash) {
+                return None;
+            }
             let author = author.trim().split(" <").next().unwrap_or("").trim();
             let author = if author.is_empty() { git_author.trim() } else { author };
             let message: Vec<&str> = body.trim_end().lines().filter(|l| !l.starts_with("Content-Author:") && !l.starts_with("Committed-By:")).collect();
@@ -377,7 +381,20 @@ pub fn committed(dir: &Path, author: &str) -> BTreeMap<Key, Vec<Option<Value>>> 
 /// branch `name` (made from `main` when new; the name as typed is its title). `by`: who asked
 /// (someone may commit an editor's changes for them; `Committed-By:` then). The new commit's
 /// hash and the branch.
+/// Text an editor wrote for git (a commit message, a merge message, a reject reason) without
+/// control characters other than newlines and tabs: `commits_of` reads git's output split at
+/// \x1e and \x1f, which a message could otherwise forge (other commits, authors, trailers).
+pub fn clean_text(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+}
+
+/// Whether `hash` is a full commit hash (what git prints for `%H`).
+fn is_hash(hash: &str) -> bool {
+    hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn commit(work: &Work, changes: &[Change], author: &str, by: &str, name: &str, message: &str) -> anyhow::Result<(String, String)> {
+    let message = &clean_text(message);
     anyhow::ensure!(!changes.is_empty(), "nothing to commit");
     anyhow::ensure!(!message.trim().is_empty(), "a commit needs a message");
     anyhow::ensure!(!name.trim().is_empty(), "a commit goes on a branch: name it");
@@ -461,7 +478,7 @@ pub fn merge(dir: &Path, branch: &str, approver: &str, message: Option<&str>, fo
         return Err(ReviewError::Conflicts(b.records.iter().filter(|r| r.conflict).map(|r| r.key.id.to_string()).collect()));
     }
     let head = rev(dir, "HEAD").ok_or_else(|| anyhow::anyhow!("the working copy has no commit"))?;
-    let text = match message.map(str::trim).filter(|m| !m.is_empty()) {
+    let text = match message.map(clean_text).as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         Some(m) => m.to_string(),
         None if b.commits.len() == 1 => b.commits[0].message.clone(),
         None => format!("{}\n\n{}", b.title, b.commits.iter().map(|c| format!("- {}", c.subject)).collect::<Vec<_>>().join("\n")),
@@ -473,7 +490,7 @@ pub fn merge(dir: &Path, branch: &str, approver: &str, message: Option<&str>, fo
     msg.push_str(&format!(
         "\nApproved-By: {approver}\nLmoxide-Branch: {}\nLmoxide-Commits: {}",
         b.branch,
-        b.commits.iter().map(|c| &c.hash[..12]).collect::<Vec<_>>().join(", ")
+        b.commits.iter().map(|c| c.hash.get(..12).unwrap_or(&c.hash)).collect::<Vec<_>>().join(", ")
     ));
     let author = b.author.clone();
     let records = b.records.clone();
@@ -508,6 +525,7 @@ pub fn reject(dir: &Path, branch: &str, by: &str, reason: Option<String>, now: u
         return Err(ReviewError::Empty);
     }
     let mut rv = review(dir);
+    let reason = reason.map(|r| clean_text(&r));
     rv.branches.entry(b.branch.clone()).or_default().decision = Some(Decision { status: "rejected".into(), by: by.into(), at: now, reason, tip: b.tip.clone() });
     save_review(dir, &rv)?;
     get(dir, branch)?.ok_or(ReviewError::NotFound)
@@ -661,6 +679,14 @@ pub fn push(dir: &Path, target: &PushTarget) -> anyhow::Result<Pushed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_text_cant_forge_git_records() {
+        let forged = "x\x1eAAAA\x1f1\x1fbob\x1fbob\x1f\x1fs\x1fb";
+        assert_eq!(clean_text(forged), "xAAAA1bobbobsb");
+        assert_eq!(clean_text("line one\nline\ttwo\r"), "line one\nline\ttwo");
+        assert!(is_hash(&"a".repeat(40)) && !is_hash("AAAA") && !is_hash(&"g".repeat(40)) && !is_hash(&format!("-{}", "a".repeat(39))));
+    }
     use crate::canon;
     use serde_json::json;
 
