@@ -468,6 +468,9 @@ struct State {
     on: Option<u32>,
     /// Bumped on every movement report; a pending (walk-there) launch is dropped if it changed.
     moves: u64,
+    /// The pending walk-there launch: stopped when a newer one starts or the player leaves (one
+    /// per player, however many reports come).
+    pending: Option<tokio::task::AbortHandle>,
 }
 
 static STATES: LazyLock<Mutex<HashMap<Id32, State>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -629,7 +632,7 @@ pub fn moved(player: Id32, playfield: Pf, pos: &world::Position, at: [f32; 3], f
     let Some(pad) = pad else { return };
     let walk = from.map_or(0.0, |f| ((at[0] - f[0]).powi(2) + (at[2] - f[2]).powi(2)).sqrt() / WALK_SPEED);
     let pos = pos.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         if walk > 0.0 {
             tokio::time::sleep(Duration::from_secs_f32(walk)).await;
             let mut states = STATES.lock().unwrap();
@@ -638,14 +641,28 @@ pub fn moved(player: Id32, playfield: Pf, pos: &world::Position, at: [f32; 3], f
                 return;
             }
             s.on = Some(pad.pad.guid);
+            // there: from here on it's the jump, which a newer walk doesn't stop
+            if s.pending.as_ref().is_some_and(|h| h.id() == tokio::task::id()) {
+                s.pending = None;
+            }
         }
         launch(player, playfield, pad, pos).await;
     });
+    // only a launch still walking there is replaced (an immediate one is the jump itself)
+    if walk > 0.0
+        && let Some(old) = STATES.lock().unwrap().entry(player).or_default().pending.replace(task.abort_handle())
+    {
+        old.abort();
+    }
 }
 
-/// Forgets a player who left.
+/// Forgets a player who left (a launch they were walking to is dropped).
 pub fn player_left(player: Id32) {
-    STATES.lock().unwrap().remove(&player);
+    if let Some(s) = STATES.lock().unwrap().remove(&player)
+        && let Some(p) = s.pending
+    {
+        p.abort();
+    }
 }
 
 /// The jump, and on through every pad it lands on that throws on (`Pad::throws_on`); a player's

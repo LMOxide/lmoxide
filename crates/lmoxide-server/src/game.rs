@@ -714,14 +714,19 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                                 world::set_motion(h.identity, motion);
                             }
                             // jump pads (click-to-move reports the path's end and its start)
-                            let from = (kind == "MoveTaskIIR_c").then(|| reported_position("CharDCMoveIIR_t", rest)).flatten();
+                            // (only a start near where the server has them, and a path of a
+                            // sensible length: it decides how long the walk tasks run)
+                            let from = (kind == "MoveTaskIIR_c")
+                                .then(|| reported_position("CharDCMoveIIR_t", rest))
+                                .flatten()
+                                .filter(|f| path_start_ok(before, *f, p));
                             crate::jumppad::moved(h.identity, place, &pos, p, from);
                             report_finds(&me, p, &outbox);
                             let playfield = place;
                             let records = crate::quests::moved(&mut quest_tracker, &mut me, character, playfield, p);
                             send_records(&mut conn, character, records).await?;
                             crate::encounter::moved(h.identity, place, p);
-                            crate::plates::moved(place, from, p);
+                            crate::plates::moved(h.identity, place, from, p);
                             crate::lost_creations::moved(character, place, p);
                             if let Some(record) = tutorial.as_mut().and_then(|t| t.moved(p)) {
                                 conn.send_as(Some(character), Endpoint::GameserverToClientRPC, client::PASS_BLOB, iir::pass_blob(&[record])).await?;
@@ -2355,6 +2360,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
         crate::npc::player_left(Id32::new(crate::territory::CHARACTER_TYPE, character));
         crate::auras::left(Id32::new(crate::territory::CHARACTER_TYPE, character));
         crate::knubot::left(Id32::new(crate::territory::CHARACTER_TYPE, character));
+        crate::plates::left(Id32::new(crate::territory::CHARACTER_TYPE, character));
         crate::jumppad::player_left(Id32::new(crate::territory::CHARACTER_TYPE, character));
         // a reconnect soon goes back to this copy (instance.rs)
         crate::instance::left(character, place);
@@ -2617,6 +2623,18 @@ fn reported_motion(kind: &str, rest: &[u8], speed: f32) -> Option<world::Motion>
     let points = std::iter::once(at(1)).chain((0..n).map(|i| at(32 + 12 * i))).collect::<Option<Vec<_>>>()?;
     let speed = crate::speed::run_speed(speed);
     Some(world::Motion::Path { points, speed, since })
+}
+
+/// The farthest a click-to-move path may start from where the server last had the player,
+/// and the longest path walked (a client's `from` decides how long jump pad and plate walks
+/// run).
+const MAX_PATH_START_OFF: f32 = 64.0;
+const MAX_PATH_LENGTH: f32 = 600.0;
+
+/// Whether a click-to-move path from `from` to `to` is one the player at `before` can walk.
+fn path_start_ok(before: [f32; 3], from: [f32; 3], to: [f32; 3]) -> bool {
+    let flat = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    flat(before, from) <= MAX_PATH_START_OFF && flat(from, to) <= MAX_PATH_LENGTH
 }
 
 /// Where a movement IIR says the character is (CharDCMoveIIR_t) or is heading
@@ -4010,6 +4028,16 @@ fn own_record(identity: Id32, character: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_starts_must_be_near_the_player() {
+        let here = [0.0, 0.0, 0.0];
+        assert!(path_start_ok(here, [1.0, 0.0, 1.0], [50.0, 0.0, 0.0]));
+        // a start far from where the server has them, or an endless path: not a walk
+        assert!(!path_start_ok(here, [1.0e7, 0.0, 0.0], [0.0, 0.0, 0.0]));
+        assert!(!path_start_ok(here, [0.0, 0.0, 0.0], [1.0e7, 0.0, 0.0]));
+        assert!(!path_start_ok(here, [f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0]));
+    }
 
     #[test]
     fn editor_characters_need_an_editor_login() {
