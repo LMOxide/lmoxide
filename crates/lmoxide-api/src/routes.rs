@@ -1736,6 +1736,8 @@ async fn ban(State(state): State<Arc<AppState>>, auth: Auth, Path(id): Path<u32>
     responses((status = OK, body = Account)))]
 async fn unban(State(state): State<Arc<AppState>>, auth: Auth, Path(id): Path<u32>) -> ApiResult<Json<Account>> {
     auth.require(Scope::Moderate)?;
+    // as ban and kick: a staff account's ban (an admin's decision) is lifted by an admin only
+    protect_staff(&state, &auth, id).await?;
     blocking(&state, move |db| {
         db.unban(id)?;
         let a = db.account(id)?.ok_or_else(|| ApiError::not_found("account"))?;

@@ -189,3 +189,33 @@ async fn link_and_login_codes() {
     }
     assert_eq!(api.call("POST", "/v1/auth/code", None, Some(json!({"code": "ZZZZ-ZZZZ"}))).await.0, StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn only_admins_unban_staff() {
+    let api = Api::new(&[]);
+    let login = |name: &'static str| {
+        let api = &api;
+        async move {
+            let (_, s) = api.call("POST", "/v1/auth/login", None, Some(json!({"username": name, "password": "password1"}))).await;
+            s["token"].as_str().unwrap().to_string()
+        }
+    };
+    let moderator_level = 3;
+    api.db.create_account("mod", Some("password1"), moderator_level).unwrap();
+    let staff = api.db.create_account("othermod", Some("password1"), moderator_level).unwrap();
+    let player = api.db.create_account("player", Some("password1"), 0).unwrap();
+    let (_, admin) = api.db.create_api_key("admin-tool", Scope::Admin).unwrap();
+    for id in [staff.id, player.id] {
+        api.db.ban(id, &lmoxide_db::Ban { until: None, reason: None }).unwrap();
+    }
+    let m = login("mod").await;
+    // a moderator lifts a player's ban, not another staff member's
+    let (s, _) = api.call("POST", &format!("/v1/accounts/{}/unban", player.id), Some(&m), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = api.call("POST", &format!("/v1/accounts/{}/unban", staff.id), Some(&m), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(api.db.account(staff.id).unwrap().unwrap().active_ban().is_some());
+    // an admin may
+    let (s, _) = api.call("POST", &format!("/v1/accounts/{}/unban", staff.id), Some(&admin), None).await;
+    assert_eq!(s, StatusCode::OK);
+}
