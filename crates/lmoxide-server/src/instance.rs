@@ -170,7 +170,15 @@ fn extra_mode(pf: Pf) -> Option<Mode> {
 /// An extra copy of a world: who it is for.
 struct Extra {
     mode: Mode,
+    /// When it was handed out: a copy nobody spawned within [`RESERVATION`] is free again.
+    at: std::time::Instant,
 }
+
+/// How long an extra copy stays reserved for the arrival it was picked for without being
+/// spawned (a login on the territory port that never opens the game connection, a Lost
+/// Creations member or preview owner who drops out before the Enter): its number is then
+/// free again, so such arrivals can't use up a world's copies until a restart.
+const RESERVATION: std::time::Duration = std::time::Duration::from_secs(120);
 
 static EXTRAS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Pf, Extra>>> = std::sync::LazyLock::new(Default::default);
 
@@ -178,9 +186,12 @@ static EXTRAS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Pf
 /// use. `None` when every copy is (`MAX_COPY`).
 pub fn new_copy(model: u32, mode: Mode) -> Option<Pf> {
     let mut extras = EXTRAS.lock().unwrap();
-    let copy = (FIRST_EXTRA_COPY..=MAX_COPY).find(|c| !extras.contains_key(&Pf::copy_of(model, *c)) && !crate::worlds::is_spawned(Pf::copy_of(model, *c)))?;
+    let free = |pf: Pf, extras: &std::collections::HashMap<Pf, Extra>| {
+        !crate::worlds::is_spawned(pf) && extras.get(&pf).is_none_or(|e| e.at.elapsed() >= RESERVATION)
+    };
+    let copy = (FIRST_EXTRA_COPY..=MAX_COPY).find(|c| free(Pf::copy_of(model, *c), &extras))?;
     let pf = Pf::copy_of(model, copy);
-    extras.insert(pf, Extra { mode });
+    extras.insert(pf, Extra { mode, at: std::time::Instant::now() });
     Some(pf)
 }
 
@@ -312,6 +323,23 @@ impl fmt::Debug for Pf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unspawned_reservations_expire() {
+        let model = 64_999;
+        let first = new_copy(model, Mode::Progression).unwrap();
+        // reserved: the next arrival gets another copy
+        assert_ne!(new_copy(model, Mode::Progression), Some(first));
+        // never spawned and older than RESERVATION: free again
+        EXTRAS.lock().unwrap().get_mut(&first).unwrap().at -= RESERVATION;
+        assert_eq!(new_copy(model, Mode::Progression), Some(first));
+        // all of them taken and fresh: none left, until they expire
+        let taken: Vec<Pf> = std::iter::from_fn(|| new_copy(model, Mode::Progression)).collect();
+        assert!(new_copy(model, Mode::Progression).is_none());
+        for pf in taken.iter().chain([&first]) {
+            forget_copy(*pf);
+        }
+    }
 
     #[test]
     fn main_copy_key_is_the_playfield_id() {

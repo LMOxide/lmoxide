@@ -1239,6 +1239,11 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 let playfield = r.u32()?;
                 let spawn = r.u32()?;
                 info!(playfield, spawn, "TeleportMe");
+                // (somewhere there is: a copy isn't reserved for a playfield nobody can go to)
+                if crate::teleport::destination(playfield).is_none() && crate::teleport::spot(playfield, spawn).is_none() {
+                    warn!(playfield, "TeleportMe to a playfield without destination data, ignored");
+                    continue;
+                }
                 teleport(&mut conn, &store, character, &mut me, &collection, &mut presence, &pos, crate::instance::towards(mode, place, playfield, character), &mut place, Some(spawn), None)
                     .await?;
             }
