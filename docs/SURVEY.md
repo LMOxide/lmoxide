@@ -152,9 +152,13 @@ have slashes. The older path forms (`/objects/{id}`, `/playfields/{pf}/notes/{id
 `/playfields/{pf}/scripts/{id}`, `/smash-achievements/{key}`, `/branches/{editor}/{name}`) still
 work behind proxies that pass `%2F`, for older dev UIs.
 
+The `/players/{account}/...` routes act on that account's character in the world editor's mode
+only; players in the play modes aren't found. Through lmoxide-api, a contributor may only name
+their own account (otherwise `403 not_your_character`); moderators and admins may name any.
+
 | Method | Path | Body | Answer |
 |---|---|---|---|
-| GET | `/surveyors` | | players online: `account_id`, `username`, `character_name`, `playfield` |
+| GET | `/surveyors` | | players online in the world editor's mode: `account_id`, `username`, `character_name`, `playfield` |
 | GET | `/catalog` | | what can be placed: `kind`, `name`, `monster_data`, `template`, `level`, `used`. Bouncers: one entry per pad look, `{kind: "bouncer", name: "Mortar (a)", monster_data: null, template: <visual id>, level: null, used}`; `place` puts one at the surveyor (facing their way) with no `target` yet |
 | GET | `/players/{account}/state` | | `PlayerState`: playfield, position, heading, selection, hidden ids, `shown_waves` (script id → wave id or `"all"`; a script that isn't there shows its first wave), what they wear, the playfield's `revision` |
 | POST | `/players/{account}/wear` | `{what: Placeable \| null}` | `PlayerState` |

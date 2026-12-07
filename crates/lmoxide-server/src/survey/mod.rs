@@ -1294,7 +1294,13 @@ fn with<T>(f: impl FnOnce(&mut State) -> Result<T, Error>) -> Result<T, Error> {
 
 /// The character of `account` online here.
 fn player_of(account: u32) -> Result<(Id32, u32), Error> {
-    let character = crate::sessions::characters_of(account).into_iter().next().ok_or_else(|| Error::NotFound(format!("account {account} has no character online")))?;
+    // only a character in the world editor's mode: these routes teleport, dress and read the
+    // player, which a contributor must not do to someone playing
+    let character = crate::sessions::players()
+        .into_iter()
+        .find(|p| p.account_id == account && in_editor_mode(p))
+        .map(|p| p.character_id)
+        .ok_or_else(|| Error::NotFound(format!("account {account} has no character online in the world editor's mode")))?;
     let id = Id32::new(crate::territory::CHARACTER_TYPE, character);
     let (pf, _) = world::whereabouts(id).ok_or_else(|| Error::NotFound(format!("account {account} isn't in a playfield yet")))?;
     Ok((id, pf.model()))
@@ -1464,11 +1470,17 @@ async fn play_preview(headers: HeaderMap, Json(req): Json<PreviewRequest>) -> R<
     Ok(Json(serde_json::json!({ "sent": sent, "character_id": player.character_id })))
 }
 
+/// Whether a player is in the world editor's mode (the only ones the survey routes act on).
+fn in_editor_mode(p: &lmoxide_control::OnlinePlayer) -> bool {
+    p.mode.as_deref() == Some(crate::instance::Mode::WorldEditor.id())
+}
+
 async fn surveyors() -> R<Vec<SurveyorInfo>> {
     with(|_| Ok(()))?;
     Ok(Json(
         crate::sessions::players()
             .into_iter()
+            .filter(in_editor_mode)
             .map(|p| SurveyorInfo { account_id: p.account_id, username: p.username, character_name: p.character_name, playfield: p.playfield })
             .collect(),
     ))

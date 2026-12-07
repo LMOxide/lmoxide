@@ -735,6 +735,24 @@ fn commits_for_others(auth: &Auth, method: &axum::http::Method, path: &str, body
     }
 }
 
+/// A contributor's world editor calls act on their own character only: `players/{account}/...`
+/// teleports, dresses and reads that account's character. Moderators and admins may name any.
+fn players_of_others(auth: &Auth, path: &str) -> Result<(), ApiError> {
+    if auth.scope.is_some_and(|s| s >= Scope::Moderate) {
+        return Ok(());
+    }
+    let decoded = percent_decode(path);
+    let mut parts = decoded.trim_start_matches('/').split('/');
+    if parts.next() != Some("players") {
+        return Ok(());
+    }
+    let named = parts.next().and_then(|a| a.parse::<u32>().ok());
+    if named.is_some() && named == auth.account {
+        return Ok(());
+    }
+    Err(ApiError::new(StatusCode::FORBIDDEN, "not_your_character", "a contributor's world editor acts on their own character only"))
+}
+
 /// `%XX` decoded (invalid escapes kept as they are), to compare a path with a route.
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -771,6 +789,7 @@ pub async fn survey(
     // the path as sent: ids with slashes in them come percent-encoded (`spawn%2F4200%2F...`)
     let path = uri.path().strip_prefix("/v1/survey/").unwrap_or_default();
     commits_for_others(&auth, &method, path, &body)?;
+    players_of_others(&auth, path)?;
     let target = match uri.query() {
         Some(q) => format!("{path}?{q}"),
         None => path.to_string(),
@@ -2143,5 +2162,20 @@ mod commit_author_tests {
         // moderators and admins may
         assert!(commits_for_others(&auth("account:mod", Some(Scope::Moderate)), &post, "commit", &body("alice")).is_ok());
         assert!(commits_for_others(&auth("api-key:tool", Some(Scope::Admin)), &post, "commit", &body("alice")).is_ok());
+    }
+
+    #[test]
+    fn contributors_act_on_their_own_character_only() {
+        let me = auth("account:bob", None); // account 1
+        for path in ["players/1/state", "players/1/teleport", "/players/1/wear", "surveyors", "catalog"] {
+            assert!(players_of_others(&me, path).is_ok(), "{path}");
+        }
+        for path in ["players/2/teleport", "players/2/state", "%70layers/2/wear", "players%2F2/wear", "players/x/state", "players/"] {
+            assert!(players_of_others(&me, path).is_err(), "{path}");
+        }
+        // a key without an account names no character of its own
+        assert!(players_of_others(&Auth { account: None, ..me.clone() }, "players/1/state").is_err());
+        assert!(players_of_others(&auth("account:mod", Some(Scope::Moderate)), "players/2/teleport").is_ok());
+        assert!(players_of_others(&auth("api-key:tool", Some(Scope::Admin)), "players/2/teleport").is_ok());
     }
 }
