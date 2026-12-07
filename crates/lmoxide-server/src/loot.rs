@@ -52,6 +52,15 @@ const EMPTIED_BAG_LINGER: Duration = Duration::from_secs(4);
 const BAG_INVENTORY_TYPE: u32 = 115;
 const BAG_INVENTORY_SIZE: u32 = 100;
 
+/// How near a public bag someone other than its owner must be to loot it (bag ids are
+/// sequential: without this anyone could take every public bag on the server from anywhere).
+const PUBLIC_REACH: f32 = 30.0;
+
+/// Whether a player at `here` is in the bag's copy and near it.
+fn near_bag(here: Option<(Pf, [f32; 3])>, playfield: Pf, pos: [f32; 3]) -> bool {
+    here.is_some_and(|(pf, at)| pf == playfield && ((at[0] - pos[0]).powi(2) + (at[1] - pos[1]).powi(2) + (at[2] - pos[2]).powi(2)).sqrt() <= PUBLIC_REACH)
+}
+
 struct Bag {
     owner: Id32,
     /// Anyone may loot it (`loot.bag_public_after` passed with nothing taken).
@@ -735,9 +744,11 @@ pub struct Taken {
 /// The player loots item `pos` of `bag`. Returns the item, or `None` if the bag or item is gone
 /// or isn't theirs. Confirms the pickup to the client.
 pub fn take(player: Id32, bag: Id32, pos: u32) -> Option<Taken> {
+    // where the player is, before BAGS is locked (world's lock is taken on its own)
+    let here = world::whereabouts(player);
     let mut bags = BAGS.lock().unwrap();
     let b = bags.get_mut(&bag)?;
-    if b.owner != player && !b.public {
+    if b.owner != player && !(b.public && near_bag(here, b.playfield, b.pos)) {
         return None;
     }
     let template = b.items.get_mut(pos as usize)?.take()?;
@@ -766,6 +777,15 @@ fn remove(bag: Id32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_bags_are_looted_from_near_them() {
+        let pf = Pf::main(1200);
+        assert!(near_bag(Some((pf, [1.0, 0.0, 1.0])), pf, [0.0, 0.0, 0.0]));
+        assert!(!near_bag(Some((pf, [100.0, 0.0, 0.0])), pf, [0.0, 0.0, 0.0]), "too far");
+        assert!(!near_bag(Some((Pf::copy_of(1200, 5), [0.0; 3])), pf, [0.0; 3]), "another copy");
+        assert!(!near_bag(None, pf, [0.0; 3]), "not in a playfield");
+    }
 
     #[test]
     fn drops_come_from_the_world() {

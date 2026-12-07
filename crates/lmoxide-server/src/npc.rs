@@ -1543,9 +1543,26 @@ pub fn summon(owner: Id32, playfield: Pf, spell: u32, pos: [f32; 3]) {
     appear(id);
 }
 
+/// How far from a player an NPC can be and still be hit or aimed at by them: beyond any
+/// ability's range, with slack for lag and leading shots.
+pub const PLAYER_REACH: f32 = 120.0;
+
+/// Whether NPC `npc` is where player `player` can reach it: the same copy, within
+/// [`PLAYER_REACH`]. Ids come from clients, and NPC ids are sequential across all copies.
+pub fn in_reach(player: Id32, npc: Id32) -> bool {
+    let Some((pf, at)) = world::whereabouts(player) else { return false };
+    let now = std::time::Instant::now();
+    NPCS.lock().unwrap().get(&npc).is_some_and(|n| n.playfield == pf && distance(n.now_at(now), at) <= PLAYER_REACH)
+}
+
 /// `attacker` hits NPC `target` with `spell` for `damage`. Returns whether it died, or `None`
 /// if `target` isn't a live NPC. A defeated NPC drops loot for the attacker.
 pub fn hit(attacker: Id32, target: Id32, spell: u32, damage: u32) -> Option<bool> {
+    // a player only hits what's in their copy and near them (an id from another copy would
+    // take another team's boss, its loot and progress, from anywhere)
+    if attacker.kind == crate::territory::CHARACTER_TYPE && !is_npc(attacker) && !in_reach(attacker, target) {
+        return None;
+    }
     let in_editor = NPCS.lock().unwrap().get(&target).is_some_and(|n| crate::instance::rules(n.playfield).editor);
     if in_editor {
         // nothing is hurt: attacking something selects it
@@ -3098,6 +3115,14 @@ pub fn remove_test_enemy(id: Id32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn players_dont_reach_npcs_they_arent_near() {
+        // a player nowhere (no playfield) reaches nothing, and an unknown NPC isn't reached
+        let player = Id32::new(crate::territory::CHARACTER_TYPE, 9_800_001);
+        assert!(!in_reach(player, Id32::new(0xC350, 9_800_002)));
+        assert_eq!(hit(player, Id32::new(0xC350, 9_800_002), 1, 10), None);
+    }
 
     #[test]
     fn actors_on_their_markers() {

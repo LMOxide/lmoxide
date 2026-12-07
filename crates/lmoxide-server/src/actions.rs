@@ -679,7 +679,9 @@ fn root_target(run: &Run) -> Target {
     }
     let aimed_at = run.caster.target.filter(|t| *t != run.caster.id);
     let current = (*run.target.lock().unwrap()).or(aimed_at);
-    if let Some((id, pos)) = current.and_then(|t| Some((t, crate::npc::position(t)?))) {
+    // (only what the caster can reach: a target id from a client may be in another copy)
+    let reachable = |t: &Id32| run.caster.id.kind != crate::territory::CHARACTER_TYPE || crate::npc::in_reach(run.caster.id, *t);
+    if let Some((id, pos)) = current.filter(reachable).and_then(|t| Some((t, crate::npc::position(t)?))) {
         return Target { id: Some(id), pos };
     }
     // a channel whose enemy fell goes on at the nearest one, as the R key's auto-aim picks one
