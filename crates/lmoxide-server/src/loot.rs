@@ -507,7 +507,7 @@ fn roll_table(id: &str, orb_bonus: u64, playfield: Pf, power: u32, out: &mut Vec
     let in_worlds = |worlds: &[String]| worlds.iter().filter_map(|w| c.worlds.get(w)).any(|w| w.playfield == playfield.model());
 
     let mut random = random;
-    let mut roller = Roller { table: &table, in_worlds: &in_worlds, orb_bonus, random: &mut random, power, rules: &c.tunables.loot.power, warnings: Vec::new() };
+    let mut roller = Roller { table: &table, in_worlds: &in_worlds, orb_bonus, random: &mut random, power, rules: &c.tunables.loot.power, warnings: Vec::new(), spent: 0 };
     let mut drops = Vec::new();
     roller.roll(id, &mut drops);
     for w in roller.warnings {

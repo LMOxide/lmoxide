@@ -14,6 +14,18 @@ use crate::units::Range;
 /// Tables nest at most this deep (a table naming itself stops there).
 pub const MAX_DEPTH: u32 = 8;
 
+/// One roll drops at most this many things (live tables drop a dozen at most; a table from the
+/// world editor's working copy isn't reviewed yet, and `hearts: 4000000000` must not allocate
+/// gigabytes).
+pub const MAX_DROPS: usize = 1_000;
+
+/// One roll does at most this much work: tables entered, weighted picks and drops (nested
+/// tables that roll themselves many times would otherwise grow as rolls^depth).
+pub const MAX_STEPS: u64 = 10_000;
+
+/// A simulation stops after this much work in all (it runs under the world editor's lock).
+pub const MAX_SIMULATION_STEPS: u64 = 20_000_000;
+
 /// One thing a roll drops.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Drop {
@@ -46,6 +58,9 @@ pub struct Roller<'a> {
     pub rules: &'a LootPower,
     /// Tables missing or nesting too deep.
     pub warnings: Vec<String>,
+    /// Work done so far (tables entered, weighted picks and drops, over all rolls): see
+    /// [`MAX_STEPS`].
+    pub spent: u64,
 }
 
 impl Roller<'_> {
@@ -56,7 +71,9 @@ impl Roller<'_> {
 
     /// A number in `r`.
     pub fn in_range(&mut self, r: Range) -> u32 {
-        r.min + ((self.random)() % u64::from(r.max - r.min + 1)) as u32
+        // in u64: [0, u32::MAX] has 2^32 values, which a u32 wraps to 0
+        let span = u64::from(r.max) - u64::from(r.min.min(r.max)) + 1;
+        r.min.min(r.max) + ((self.random)() % span) as u32
     }
 
     /// One of `items` (weight, value), by weight.
@@ -79,10 +96,31 @@ impl Roller<'_> {
     /// those without `chance` or `weight` always drop, and the weighted ones (`rolls` times, one
     /// each) where the first of them is listed.
     pub fn roll(&mut self, id: &str, out: &mut Vec<Drop>) {
-        self.roll_at(id, 0, out)
+        let limit = self.spent + MAX_STEPS;
+        self.roll_at(id, 0, limit, out)
     }
 
-    fn roll_at(&mut self, id: &str, depth: u32, out: &mut Vec<Drop>) {
+    /// Counts one step of work; false (and a warning) once the roll's budget is spent.
+    fn step(&mut self, limit: u64, id: &str) -> bool {
+        if self.spent >= limit {
+            if !self.warnings.iter().any(|w| w.starts_with("loot roll too large")) {
+                self.warnings.push(format!("loot roll too large at {id}: stopped after {MAX_STEPS} steps"));
+            }
+            return false;
+        }
+        self.spent += 1;
+        true
+    }
+
+    /// Whether `out` holds the most one roll drops (`MAX_DROPS`).
+    fn full(&self, out: &[Drop]) -> bool {
+        out.len() >= MAX_DROPS
+    }
+
+    fn roll_at(&mut self, id: &str, depth: u32, limit: u64, out: &mut Vec<Drop>) {
+        if !self.step(limit, id) || self.full(out) {
+            return;
+        }
         let Some(table) = (self.table)(id) else {
             self.warnings.push(format!("no loot table {id}"));
             return;
@@ -104,8 +142,11 @@ impl Roller<'_> {
                     weighted_done = true;
                     let choices: Vec<(u32, usize)> = weighted.iter().enumerate().map(|(i, e)| (e.weight.unwrap_or(0), i)).collect();
                     for _ in 0..table.rolls {
+                        if !self.step(limit, id) || self.full(out) {
+                            break;
+                        }
                         if let Some(i) = self.pick_weighted(&choices) {
-                            self.give(&weighted[i].drop, depth, out);
+                            self.give(&weighted[i].drop, depth, limit, out);
                         }
                     }
                 }
@@ -130,36 +171,41 @@ impl Roller<'_> {
                 }
             };
             if drops {
-                self.give(&e.drop, depth, out);
+                self.give(&e.drop, depth, limit, out);
             }
         }
     }
 
     /// The drops of one loot bundle.
-    fn give(&mut self, b: &LootBundle, depth: u32, out: &mut Vec<Drop>) {
+    fn give(&mut self, b: &LootBundle, depth: u32, limit: u64, out: &mut Vec<Drop>) {
+        // never more than MAX_DROPS in all; each drop counts as work too
+        let room = |out: &Vec<Drop>, n: u32| (n as usize).min(MAX_DROPS.saturating_sub(out.len()));
+        let before = out.len();
         for (r, d) in [(b.stars, Drop::Star), (b.hearts, Drop::Heart), (b.potions, Drop::Potion)] {
             if let Some(r) = r {
                 let mut n = self.in_range(r);
                 if d == Drop::Star && n > 0 {
                     n = ((f64::from(n) * LootPower::factor(&self.rules.stars, self.power)).round() as u32).max(1);
                 }
-                out.extend(std::iter::repeat_n(d, n as usize));
+                out.extend(std::iter::repeat_n(d, room(out, n)));
             }
         }
         if let Some(d) = &b.minifig_parts {
             let n = self.in_range(d.count);
-            out.extend(std::iter::repeat_n(Drop::Part(d.from.clone()), n as usize));
+            out.extend(std::iter::repeat_n(Drop::Part(d.from.clone()), room(out, n)));
         }
         if let Some(d) = &b.minifig_bags {
             let n = self.in_range(d.count);
-            out.extend(std::iter::repeat_n(Drop::Bag(d.from.clone()), n as usize));
+            out.extend(std::iter::repeat_n(Drop::Bag(d.from.clone()), room(out, n)));
         }
         if !b.chest.is_empty() {
             out.push(Drop::Chest(b.chest.clone()));
         }
-        out.extend(b.items.iter().cloned().map(Drop::Item));
+        let n = room(out, b.items.len() as u32);
+        out.extend(b.items.iter().take(n).cloned().map(Drop::Item));
+        self.spent += (out.len() - before) as u64;
         if let Some(table) = &b.table {
-            self.roll_at(table, depth + 1, out);
+            self.roll_at(table, depth + 1, limit, out);
         }
     }
 }
@@ -211,10 +257,17 @@ pub fn simulate(table: &dyn Fn(&str) -> Option<LootTable>, in_worlds: &dyn Fn(&[
         state ^= state >> 27;
         state.wrapping_mul(0x2545_f491_4f6c_dd1d)
     };
-    let mut r = Roller { table, in_worlds, orb_bonus: 0, random: &mut random, power, rules, warnings: Vec::new() };
+    let mut r = Roller { table, in_worlds, orb_bonus: 0, random: &mut random, power, rules, warnings: Vec::new(), spent: 0 };
     let mut counts: BTreeMap<String, (u64, u32)> = BTreeMap::new();
     let mut empty = 0;
-    for _ in 0..rolls {
+    let asked = rolls;
+    let mut rolls = 0;
+    for _ in 0..asked {
+        if r.spent >= MAX_SIMULATION_STEPS {
+            r.warnings.push(format!("simulation stopped after {rolls} of {asked} rolls (too much work)"));
+            break;
+        }
+        rolls += 1;
         let mut out = Vec::new();
         r.roll(id, &mut out);
         if out.is_empty() {
@@ -243,6 +296,38 @@ pub fn simulate(table: &dyn Fn(&str) -> Option<LootTable>, in_worlds: &dyn Fn(&[
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn tables(list: &[serde_json::Value]) -> BTreeMap<String, LootTable> {
+        list.iter().map(|v| (v["id"].as_str().unwrap().to_string(), serde_json::from_value(v.clone()).unwrap())).collect()
+    }
+
+    #[test]
+    fn huge_tables_are_bounded() {
+        let t = tables(&[
+            json!({ "id": "loot/many", "entries": [{ "drop": { "hearts": 4_000_000_000u32, "stars": [0, 4_294_967_295u32] } }] }),
+            json!({ "id": "loot/full", "entries": [{ "drop": { "hearts": [0, 4_294_967_295u32] } }] }),
+            json!({ "id": "loot/rolls", "rolls": 4_000_000_000u32, "entries": [{ "weight": 1, "drop": {} }] }),
+            json!({ "id": "loot/fan", "rolls": 50, "entries": [{ "weight": 1, "drop": { "table": "loot/fan" } }] }),
+        ]);
+        let table = |id: &str| t.get(id).cloned();
+        let rules = LootPower::default();
+        for id in ["loot/many", "loot/full", "loot/rolls", "loot/fan"] {
+            let start = std::time::Instant::now();
+            let sim = simulate(&table, &|_| true, id, 200_000, 1000, &rules);
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "{id} took {:?}", start.elapsed());
+            assert!(sim.rates.iter().all(|r| r.per_roll <= MAX_DROPS as f64), "{id}");
+        }
+        // a [0, u32::MAX] range no longer divides by zero
+        let mut zero = || 0u64;
+        let mut r = Roller { table: &table, in_worlds: &|_| true, orb_bonus: 0, random: &mut zero, power: 1000, rules: &rules, warnings: Vec::new(), spent: 0 };
+        assert_eq!(r.in_range(Range { min: 0, max: u32::MAX }), 0);
+        let mut out = Vec::new();
+        r.roll("loot/many", &mut out);
+        assert_eq!(out.len(), MAX_DROPS);
+        let mut out = Vec::new();
+        r.roll("loot/fan", &mut out);
+        assert!(r.warnings.iter().any(|w| w.starts_with("loot roll too large")), "{:?}", r.warnings);
+    }
 
     #[test]
     fn rates_follow_the_rules() {
