@@ -33,6 +33,10 @@ impl Key {
     }
 
     pub fn parse(id: &str, feature: impl Into<String>) -> Result<Self, String> {
+        let feature = feature.into();
+        if !lmoxide_survey::features::valid(&feature) {
+            return Err(format!("not a feature: {feature:?}"));
+        }
         Ok(Key::new(id.parse()?, feature))
     }
 
@@ -128,6 +132,11 @@ fn rev_of(v: &Value) -> u64 {
 
 /// Where a feature's files go: `live` at the top, `feature/x` in `features/x/`, `other/x` in
 /// `features/other/x/`.
+/// Whether a path relative to the tree stays inside it (only plain names: no `..`, no root).
+fn inside(rel: &Path) -> bool {
+    rel.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 fn feature_dir(feature: &str) -> PathBuf {
     match feature {
         "live" => PathBuf::new(),
@@ -516,6 +525,9 @@ impl Work {
             .feature
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| "live".into());
+        if !lmoxide_survey::features::valid(&feature) {
+            return Err(EditError::Invalid(vec![format!("not a feature: {feature:?}")]));
+        }
         let o = value
             .as_object_mut()
             .ok_or_else(|| EditError::Invalid(vec!["fields must be an object".into()]))?;
@@ -540,6 +552,9 @@ impl Work {
 
     /// Where a record goes: its kind's folder or world file, in its feature's folder.
     pub fn file_for(&self, key: &Key) -> Result<PathBuf, EditError> {
+        if !lmoxide_survey::features::valid(&key.feature) || !crate::id::plain_slug(&key.id.slug) {
+            return Err(EditError::Invalid(vec![format!("{} ({}) can't name a file", key.id, key.feature)]));
+        }
         let kind = key.id.kind;
         let path = KINDS.iter().find(|(k, _)| *k == kind.as_str()).map(|(_, p)| *p).expect("kind");
         let slug_part = &key.id.slug;
@@ -700,6 +715,9 @@ impl Work {
             _ => true,
         };
         if remove_file {
+            if !inside(&entry.file) {
+                return Err(EditError::Io(format!("{}: outside the content tree", entry.file.display())));
+            }
             self.files.remove(&entry.file);
             std::fs::remove_file(self.dir.join(&entry.file)).map_err(|e| EditError::Io(e.to_string()))
         } else {
@@ -838,6 +856,9 @@ impl Work {
     /// Writes a file of the tree anew (canonical form), through a temporary file.
     fn write(&self, rel: &Path) -> Result<(), EditError> {
         let io = |e: &dyn std::fmt::Display| EditError::Io(format!("{}: {e}", rel.display()));
+        if !inside(rel) {
+            return Err(io(&"outside the content tree"));
+        }
         let parsed = |k: &Key| typed(self.records[k].value.clone()).map_err(|e| io(&e));
         let text = match self.files.get(rel) {
             Some(Layout::Record(k)) => canon::to_string(&parsed(k)?),
@@ -1098,6 +1119,37 @@ mod tests {
         }
         assert!(!dir.join("worlds/4200-isle/spawns.json").exists());
         assert!(crate::load::format_tree(&dir, true).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ids_and_features_stay_in_the_tree() {
+        let dir = tree("escape");
+        let mut w = Work::open(&dir).unwrap();
+        for feature in ["/tmp/lmoxide-escape", "../escape", "feature/../../escape", "features/x", "Feature/x"] {
+            let made = w.create(
+                NewRecord {
+                    kind: "npc".into(),
+                    name: "x".into(),
+                    feature: Some(feature.into()),
+                    ..Default::default()
+                },
+                "",
+                1,
+            );
+            assert!(matches!(made, Err(EditError::Invalid(_))), "{feature}");
+            assert!(Key::parse("npc/x", feature).is_err(), "{feature}");
+        }
+        for id in ["script/4200/../../../escape", "npc/../escape", "npc/a/b", "npc/a.b"] {
+            assert!(Key::parse(id, "live").is_err(), "{id}");
+        }
+        // a key built in code is checked again before it names a file
+        let sneaky = Key::new(RecordId::new(RecordKind::Npc, None, "../escape"), "live");
+        assert!(matches!(w.file_for(&sneaky), Err(EditError::Invalid(_))));
+        let sneaky = Key::new(RecordId::new(RecordKind::Npc, None, "x"), "/tmp");
+        assert!(matches!(w.file_for(&sneaky), Err(EditError::Invalid(_))));
+        assert!(!inside(Path::new("../x.json")) && !inside(Path::new("/x.json")) && inside(Path::new("npcs/x.json")));
+        assert!(!dir.parent().unwrap().join("escape.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

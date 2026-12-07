@@ -19,7 +19,9 @@ history on play servers), `crates/lmoxide-content/src/model.rs` (every record ty
   `bouncer`, `area`, `trigger`, `puzzle`, `script`, `region`, `npc`, `faction`, `object`, `skill`,
   `buff`, `loot`, `item`, `minifig`, `dialogue`, `achievement`) plus `tunables.json`,
   `texts.json` and `content.json`. Ids are `<kind>/<slug>` (world records
-  `<kind>/<playfield>/<slug>`), files are canonical JSON (`lmoxide-content fmt`), every record has
+  `<kind>/<playfield>/<slug>`; a slug is letters, digits, `-` and `_` only, and a feature id is
+  `live`, `feature/...` or `other/...` in lowercase letters, digits and `-`, so neither can name a
+  file outside the tree), files are canonical JSON (`lmoxide-content fmt`), every record has
   `extends`, `feature`, `source`, `tags`, `comment`, `rev`, `author` and `updated`. The loader
   (`lmoxide_content::load`) applies features, `extends` and spawn `overrides` and reports
   every problem. The game and API servers read only this tree.
