@@ -89,6 +89,9 @@ passes on as they are.
 | smash rule | an achievement's `rule` (an achievement by lore id), or a rule-only `achievement` record named by `client_name` (`category:`, `drop:`, `find:`, `minifigure:` keys) |
 | feature | `features.json` (the registry; records name their feature) |
 
+Trigger walls in the working copy fire only for characters in the world editor's copies and their
+previews, never in the play modes: there they come from the played content, after review.
+
 Saves write the record's file at once (canonical form). The world editor's Definitions tab edits
 every other kind (NPCs, objects, skills, buffs, loot, items, minifigures, dialogues,
 achievements, regions, factions).

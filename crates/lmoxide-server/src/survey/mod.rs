@@ -2994,6 +2994,11 @@ fn remove_wall(st: &mut State, work: &mut Work, id: &str, author: &str) -> Resul
 }
 
 /// Checks every player's moves against the trigger walls of their playfield.
+/// Whether the working copy's trigger walls fire in copy `pf`.
+fn walls_run_in(pf: crate::instance::Pf) -> bool {
+    crate::instance::rules(pf).editor || crate::preview::of(pf).is_some()
+}
+
 async fn watch_walls() {
     let mut tick = tokio::time::interval(WALL_TICK);
     loop {
@@ -3003,8 +3008,10 @@ async fn watch_walls() {
             .into_iter()
             .filter_map(|p| {
                 let id = Id32::new(crate::territory::CHARACTER_TYPE, p.character_id);
-                let pf = world::whereabouts(id)?.0.model();
-                Some((id, pf, world::live_position(id)?))
+                let pf = world::whereabouts(id)?.0;
+                // the working copy's walls are unreviewed: only the world editor's copies and
+                // its previews run them, never the play modes (as bouncers: jumppad::pads_of)
+                walls_run_in(pf).then(|| Some((id, pf.model(), world::live_position(id)?)))?
             })
             .collect();
         let mut guard = STATE.lock().unwrap();
@@ -3546,6 +3553,15 @@ async fn delete_smash_rule(Path(key): Path<String>, headers: HeaderMap) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walls_fire_only_in_the_editors_copies() {
+        use crate::instance::Mode;
+        assert!(walls_run_in(Mode::WorldEditor.main(1200)));
+        for mode in Mode::ALL.into_iter().filter(|m| !m.rules().editor) {
+            assert!(!walls_run_in(mode.main(1200)), "{}", mode.id());
+        }
+    }
 
     /// Status and body of one request to the survey routes.
     async fn ask(method: &str, uri: &str, body: &str) -> (u16, String) {
