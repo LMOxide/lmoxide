@@ -120,11 +120,6 @@ struct Tree {
     playfields: HashMap<u32, String>,
 }
 
-/// Whether `id` is an achievement's id (granting it gives its stars and reward).
-pub fn is_achievement(id: u32) -> bool {
-    TREE.by_id.contains_key(&id)
-}
-
 static TREE: LazyLock<Tree> = LazyLock::new(|| {
     let data: Data = serde_json::from_value(lmoxide_content::compat::achievements_file(crate::gamedata::get())).expect("achievements");
     let by_id = data.achievements.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
