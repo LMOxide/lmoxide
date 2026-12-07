@@ -32,6 +32,11 @@ static TAGS: LazyLock<HashMap<u32, [u32; 4]>> =
 /// The aura each player shows.
 static SHOWN: LazyLock<Mutex<HashMap<Id32, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Whether `tag` is one of any minifigure's aura tags.
+pub fn is_aura_tag(tag: u32) -> bool {
+    TAGS.values().any(|t| t.contains(&tag))
+}
+
 /// The four aura tags of `template` (empty: it has no aura).
 pub fn tags(template: u32) -> Vec<u32> {
     TAGS.get(&template).map_or_else(Vec::new, |t| t.to_vec())

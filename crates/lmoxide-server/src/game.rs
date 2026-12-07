@@ -2325,7 +2325,11 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 // TutorialShown(uint32 tag): a tutorial tip seen (or skipped outside the
                 // tutorial). Live answered AddTag(tag, 0) and kept it, so it isn't shown again.
                 let tag = r.u32()?;
-                if !me.tags.contains_key(&tag) {
+                // a tip's tag only: never an achievement (it would grant it, its stars and
+                // reward) or a minifigure's aura tag (the aura everyone sees)
+                if crate::achievements::is_achievement(tag) || crate::auras::is_aura_tag(tag) {
+                    warn!(tag, "TutorialShown with an achievement or aura tag, ignored");
+                } else if !me.tags.contains_key(&tag) {
                     let out = progress(&mut me, &collection, character, Some((Some(&crate::achievements::Event::Tag(tag)), 1)));
                     send_progress(&mut conn, character, place, &mut me, &mut collection, out).await?;
                 }

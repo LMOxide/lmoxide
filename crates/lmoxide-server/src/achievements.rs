@@ -120,6 +120,11 @@ struct Tree {
     playfields: HashMap<u32, String>,
 }
 
+/// Whether `id` is an achievement's id (granting it gives its stars and reward).
+pub fn is_achievement(id: u32) -> bool {
+    TREE.by_id.contains_key(&id)
+}
+
 static TREE: LazyLock<Tree> = LazyLock::new(|| {
     let data: Data = serde_json::from_value(lmoxide_content::compat::achievements_file(crate::gamedata::get())).expect("achievements");
     let by_id = data.achievements.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
@@ -872,6 +877,20 @@ pub fn summary(c: &Character) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tips_cant_be_achievements_or_auras() {
+        // every achievement and aura tag is recognised, so TutorialShown refuses it
+        for a in &TREE.all {
+            assert!(is_achievement(a.id));
+        }
+        for t in crate::minifigs::all() {
+            for tag in crate::auras::tags(t) {
+                assert!(crate::auras::is_aura_tag(tag), "{tag}");
+            }
+        }
+        assert!(!is_achievement(u32::MAX) && !crate::auras::is_aura_tag(u32::MAX));
+    }
 
     fn character() -> Character {
         Character {
