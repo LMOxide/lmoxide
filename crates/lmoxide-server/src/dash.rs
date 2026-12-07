@@ -136,7 +136,7 @@ pub fn start_then(
         crate::npc::hit_column_with(caster, playfield, start, end, dash.radius, spell, damage(m), |t| show_hit(caster, t, &dash.path_visuals));
     }
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs_f32(t + SETTLE)).await;
+        tokio::time::sleep(crate::secs(t + SETTLE)).await;
         *pos.lock().unwrap() = end;
         let mut records = vec![substate_record(caster, BCC_EXIT_SUBSTATE)];
         if dash.effect != 0 {
@@ -170,7 +170,7 @@ pub fn leap(caster: Id32, pos: world::Position, point: Option<[f32; 3]>, facing:
     info!(?caster, len, ?end, "leap");
     world::send_playfield(caster, true, world::Out::Records(vec![path_record(caster, start, end, len), substate_record(caster, BCC_ENTER_SUBSTATE)]));
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs_f32(t + SETTLE)).await;
+        tokio::time::sleep(crate::secs(t + SETTLE)).await;
         *pos.lock().unwrap() = end;
         world::send_playfield(caster, true, world::Out::Records(vec![substate_record(caster, BCC_EXIT_SUBSTATE), stop_record(caster, end, dir)]));
         arrive(end);

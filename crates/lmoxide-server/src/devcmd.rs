@@ -986,7 +986,7 @@ pub fn run(message: &str, playfield: Pf, pos: [f32; 3]) -> Action {
         "buff" => match (args.first(), args.get(1).map(|s| s.parse::<f32>())) {
             (Some(b), None | Some(Ok(_))) => {
                 let id = if b.starts_with("buff/") { b.to_string() } else { format!("buff/{b}") };
-                Action::Buff(id, args.get(1).and_then(|s| s.parse::<f32>().ok()).map(|s| std::time::Duration::from_secs_f32(s.max(0.1))))
+                Action::Buff(id, args.get(1).and_then(|s| s.parse::<f32>().ok()).map(|s| crate::secs(s.max(0.1))))
             }
             _ => reply(vec!["usage: !buff <buff id> [secs] (!buff speed-pad)".into()]),
         },

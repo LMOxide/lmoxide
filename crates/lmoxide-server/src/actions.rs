@@ -634,7 +634,7 @@ fn set_recharge(player: Id32, spell: u32, d: Duration) {
 /// Changes the time left of `player`'s recharging `spell` by `secs` (negative: shorter).
 fn add_recharge(player: Id32, spell: u32, secs: f32) {
     if let Some(t) = RECHARGE.lock().unwrap().get_mut(&(player, spell)) {
-        let d = Duration::from_secs_f32(secs.abs());
+        let d = crate::secs(secs.abs());
         *t = if secs < 0.0 { t.checked_sub(d).unwrap_or(*t) } else { *t + d };
         debug!(?player, spell, secs, left = ?t.saturating_duration_since(Instant::now()), "recharge changed");
     }
@@ -1914,7 +1914,7 @@ mod tests {
         assert_eq!(recast_time(668_775), Some((663_965, Duration::from_millis(7500))));
         // Air Time: 6.5 s, 1 s less for each enemy its landing hits (595567, script 3823)
         let p = Id32::new(crate::territory::CHARACTER_TYPE, 1_000_000_781);
-        set_recharge(p, 595_462, Duration::from_secs_f32(6.5));
+        set_recharge(p, 595_462, crate::secs(6.5));
         add_recharge(p, 595_462, -1.0);
         let left = RECHARGE.lock().unwrap()[&(p, 595_462)].saturating_duration_since(Instant::now());
         assert!(recharging(p, 595_462) && left > Duration::from_secs(5) && left <= Duration::from_millis(5500), "{left:?}");

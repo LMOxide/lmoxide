@@ -590,7 +590,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                                 for command in commands.split(';').map(str::trim).filter(|c| !c.is_empty()) {
                                     // "!sleep <secs>" waits before the next one
                                     if let Some(secs) = command.strip_prefix("!sleep ").and_then(|t| t.trim().parse::<f32>().ok()) {
-                                        tokio::time::sleep(std::time::Duration::from_secs_f32(secs)).await;
+                                        tokio::time::sleep(crate::secs(secs)).await;
                                         continue;
                                     }
                                     let _ = outbox.send(world::Out::Command(command.to_string(), None));
@@ -934,10 +934,12 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                                         .map_or(50, |&(_, t)| crate::combat::damage(t, me.upgrade(t), spell, None, me.level()));
                                     // MagicCommand data: u32, u32 spell, u8 0 + ground position, or u8 1.
                                     // Melee attacks target the caster itself and hit what's around it.
-                                    let ground = (data.get(8) == Some(&0)).then(|| {
-                                        let f = |i: usize| f32::from_be_bytes(data[i..i + 4].try_into().unwrap());
-                                        [f(9), f(13), f(17)]
-                                    }).filter(|_| data.len() >= 21);
+                                    let ground = (data.get(8) == Some(&0) && data.len() >= 21)
+                                        .then(|| {
+                                            let f = |i: usize| sane(f32::from_be_bytes(data[i..i + 4].try_into().unwrap()));
+                                            Some([f(9)?, f(13)?, f(17)?])
+                                        })
+                                        .flatten();
                                     let target_id = target.map(|(kind, instance)| Id32::new(kind, instance));
                                     if crate::npc::is_summon(spell) {
                                         // The client re-sends the cast while the button is held;
@@ -1260,7 +1262,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 // aims now
                 let _command = r.u32()?;
                 let at = [r.f32()?, r.f32()?, r.f32()?];
-                if let Some(p) = &presence {
+                if let (Some(p), true) = (&presence, at.iter().all(|v| sane(*v).is_some())) {
                     crate::actions::aim(p.id(), at);
                 }
             }
@@ -2602,7 +2604,7 @@ impl Portals {
 
 /// (`speed`: the character's factor, `!speed`)
 fn reported_motion(kind: &str, rest: &[u8], speed: f32) -> Option<world::Motion> {
-    let f = |i: usize| rest.get(i..i + 4).map(|b| f32::from_be_bytes(b.try_into().unwrap()));
+    let f = |i: usize| rest.get(i..i + 4).and_then(|b| sane(f32::from_be_bytes(b.try_into().unwrap())));
     let at = |i: usize| Some([f(i)?, f(i + 4)?, f(i + 8)?]);
     let since = std::time::Instant::now();
     if kind == "CharDCMoveIIR_t" {
@@ -2619,10 +2621,16 @@ fn reported_motion(kind: &str, rest: &[u8], speed: f32) -> Option<world::Motion>
     Some(world::Motion::Path { points, speed, since })
 }
 
+/// A coordinate or velocity from a client, if it is one: NaN, infinities and values far beyond
+/// any map would reach NPCs' positions and timers (knockbacks, aim) and break them.
+fn sane(v: f32) -> Option<f32> {
+    (v.is_finite() && v.abs() <= 1.0e6).then_some(v)
+}
+
 /// Where a movement IIR says the character is (CharDCMoveIIR_t) or is heading
 /// (MoveTaskIIR_c: the path's last waypoint). See `move_record` / `move_task_record`.
 fn reported_position(kind: &str, rest: &[u8]) -> Option<[f32; 3]> {
-    let f = |i: usize| rest.get(i..i + 4).map(|b| f32::from_be_bytes(b.try_into().unwrap()));
+    let f = |i: usize| rest.get(i..i + 4).and_then(|b| sane(f32::from_be_bytes(b.try_into().unwrap())));
     let at = |i: usize| Some([f(i)?, f(i + 4)?, f(i + 8)?]);
     match kind {
         "CharDCMoveIIR_t" => at(1),
@@ -3037,12 +3045,12 @@ fn run_charge(
     auto_fired: Arc<Mutex<Option<(u32, std::time::Instant)>>>,
 ) {
     let Some(p) = crate::projectile::params(spell) else { return };
-    let full = std::time::Duration::from_secs_f32(p.channel_interval * p.charge_items.len().saturating_sub(1) as f32);
+    let full = crate::secs(p.channel_interval * p.charge_items.len().saturating_sub(1) as f32);
     let until = full + CHARGE_HOLD;
     let buff = p.channel_buff;
     let counter_buff = p.counter_buff;
     let full_item = p.charge_items.last().copied();
-    let tick = std::time::Duration::from_secs_f32(p.channel_interval.max(0.1));
+    let tick = crate::secs(p.channel_interval.max(0.1));
     tokio::spawn(async move {
         // The channel buff (Big Blast: 635802, the orb, TimeExist 0.75 s) is cast on the press
         // and again on every channel tick (the spell's tick action list), as live did; each
@@ -3303,6 +3311,13 @@ fn equip(me: &mut Character, collection: &mut Collection, data: &[u8]) -> Option
     if src_inv != crate::collection::COLLECTION_INVENTORY || dst_inv != crate::collection::TEAM_INVENTORY {
         return None;
     }
+    // positions come from the client: within the collection (growing it to a client's
+    // u32 would allocate gigabytes), and a team slot the team has
+    let swap_pos = if swap_inv == crate::collection::COLLECTION_INVENTORY { swap_pos } else { src_pos };
+    if !crate::collection::in_collection(src_pos) || !crate::collection::in_collection(swap_pos) || !crate::collection::TEAM_SLOTS.contains(&dst_slot) {
+        warn!(src_pos, swap_pos, dst_slot, "equip refused: position out of range");
+        return None;
+    }
     let template = collection.take(src_pos)?;
     let displaced = match me.team.iter_mut().find(|(s, _)| *s == dst_slot) {
         Some(entry) => Some(std::mem::replace(&mut entry.1, template)),
@@ -3312,7 +3327,7 @@ fn equip(me: &mut Character, collection: &mut Collection, data: &[u8]) -> Option
         }
     };
     if let Some(old) = displaced {
-        collection.put(if swap_inv == crate::collection::COLLECTION_INVENTORY { swap_pos } else { src_pos }, old);
+        collection.put(swap_pos, old);
     }
     Some((dst_slot, template))
 }
@@ -3448,7 +3463,7 @@ pub async fn run_bot(playfield: Pf) {
             world::broadcast(id, records.to_vec());
             info!(spell, observed, "bot cast");
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs_f32(hold)).await;
+                tokio::time::sleep(crate::secs(hold)).await;
                 info!(spell, observed, "bot cast ended");
                 world::broadcast(id, crate::npc::observed_end(id, id, spell, observed));
             });
@@ -4010,6 +4025,53 @@ fn own_record(identity: Id32, character: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// EquipItemCommand data: source inventory + position, destination + slot, swap
+    /// inventory + position (ID32s as type, instance).
+    fn equip_data(src_pos: u32, dst_slot: u32, swap_pos: u32) -> Vec<u8> {
+        use crate::collection::{COLLECTION_INVENTORY, TEAM_INVENTORY};
+        [COLLECTION_INVENTORY, 0, src_pos, TEAM_INVENTORY, 0, dst_slot, COLLECTION_INVENTORY, 0, swap_pos]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn equip_refuses_positions_out_of_range() {
+        let mut me = new_character("A".into(), crate::instance::Mode::Maxed, 1200);
+        me.team = vec![(6, 1), (8, 2)];
+        let mut collection = Collection { slots: vec![Some(10), Some(11)] };
+        // a swap far beyond the collection would have grown it to u32::MAX entries
+        assert_eq!(equip(&mut me, &mut collection, &equip_data(0, 6, 0xFFFF_FFF0)), None);
+        assert_eq!(equip(&mut me, &mut collection, &equip_data(0x8000_0000, 6, 1)), None);
+        assert_eq!(equip(&mut me, &mut collection, &equip_data(0, 7, 1)), None);
+        assert_eq!((collection.slots.len(), me.team.len()), (2, 2), "nothing changed");
+        // a real swap still works
+        assert_eq!(equip(&mut me, &mut collection, &equip_data(0, 6, 0)), Some((6, 10)));
+        assert_eq!(collection.slots, vec![Some(1), Some(11)]);
+        // and put never grows past the collection
+        collection.put(u32::MAX, 3);
+        assert_eq!(collection.slots.len(), 2);
+    }
+
+    #[test]
+    fn client_floats_must_be_sane() {
+        assert_eq!(sane(1.5), Some(1.5));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0e9] {
+            assert_eq!(sane(bad), None, "{bad}");
+        }
+        // CharDCMoveIIR_t: flags, then x, y, z
+        let mut rest = vec![0x04];
+        for v in [f32::NAN, 0.0, 0.0] {
+            rest.extend(v.to_be_bytes());
+        }
+        assert_eq!(reported_position("CharDCMoveIIR_t", &rest), None);
+        assert!(reported_motion("CharDCMoveIIR_t", &rest, 1.0).is_none());
+        assert_eq!(crate::secs(f32::NAN), std::time::Duration::ZERO);
+        assert_eq!(crate::secs(-1.0), std::time::Duration::ZERO);
+        assert_eq!(crate::secs(f32::INFINITY), std::time::Duration::from_secs(86_400));
+        assert_eq!(crate::secs(0.5), std::time::Duration::from_millis(500));
+    }
 
     #[test]
     fn editor_characters_need_an_editor_login() {

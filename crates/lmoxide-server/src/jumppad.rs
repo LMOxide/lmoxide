@@ -631,7 +631,7 @@ pub fn moved(player: Id32, playfield: Pf, pos: &world::Position, at: [f32; 3], f
     let pos = pos.clone();
     tokio::spawn(async move {
         if walk > 0.0 {
-            tokio::time::sleep(Duration::from_secs_f32(walk)).await;
+            tokio::time::sleep(crate::secs(walk)).await;
             let mut states = STATES.lock().unwrap();
             let s = states.entry(player).or_default();
             if s.moves != moves {
@@ -787,7 +787,7 @@ async fn fly(player: Id32, pos: &world::Position, end: [f32; 3], apex: f32, laun
     let dir = [dx / h, dz / h];
     {
         let mut states = STATES.lock().unwrap();
-        states.entry(player).or_default().airborne_until = Some(Instant::now() + Duration::from_secs_f32(t + 0.3));
+        states.entry(player).or_default().airborne_until = Some(Instant::now() + crate::secs(t + 0.3));
     }
     // `ParameterizedBallisticMoveTask` (12): u8 0, start, u8 12, u8 0, f32 T, f32 T, f32 0,
     // start, end, horizontal direction, u8 0, u8 0, f32 horizontal speed, f32 vertical speed,
@@ -801,9 +801,9 @@ async fn fly(player: Id32, pos: &world::Position, end: [f32; 3], apex: f32, laun
     records.extend([stop_record(player, start, dir), flight, effects::buff_add(player, LOCK_BUFF, Id32::default(), 1500)]);
     world::send_playfield(player, true, world::Out::Records(records));
 
-    tokio::time::sleep(Duration::from_secs_f32((t - 0.2).max(0.0))).await;
+    tokio::time::sleep(crate::secs((t - 0.2).max(0.0))).await;
     world::send_playfield(player, true, world::Out::Records(vec![effects::effect_package(player, LANDING_EFFECT)]));
-    tokio::time::sleep(Duration::from_secs_f32(t.min(0.2))).await;
+    tokio::time::sleep(crate::secs(t.min(0.2))).await;
     *pos.lock().unwrap() = end;
     world::send_playfield(player, true, world::Out::Records(vec![stop_record(player, end, dir)]));
     end

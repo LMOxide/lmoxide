@@ -101,7 +101,7 @@ pub fn moved(playfield: Pf, from: Option<[f32; 3]>, pos: [f32; 3]) {
     tokio::spawn(async move {
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
-            tokio::time::sleep(Duration::from_secs_f32(length / steps as f32 / WALK_SPEED)).await;
+            tokio::time::sleep(crate::secs(length / steps as f32 / WALK_SPEED)).await;
             step(playfield, [from[0] + (pos[0] - from[0]) * t, from[1] + (pos[1] - from[1]) * t, from[2] + (pos[2] - from[2]) * t]);
         }
     });

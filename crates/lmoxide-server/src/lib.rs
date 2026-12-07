@@ -71,6 +71,14 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// A wait of `s` seconds for anything computed from positions, speeds or client data:
+/// `Duration::from_secs_f32` panics on NaN, infinity or a negative value, and one bad float
+/// (a client's NaN position) must not take down the task that computes it. Non-positive and
+/// NaN give zero; the rest is capped at a day.
+pub(crate) fn secs(s: f32) -> std::time::Duration {
+    if s > 0.0 { std::time::Duration::from_secs_f32(s.min(86_400.0)) } else { std::time::Duration::ZERO }
+}
+
 /// LMOxide game server for LEGO Minifigures Online: universe agent, territory manager, game
 /// and chat servers, and the internal control interface for lmoxide-api.
 ///

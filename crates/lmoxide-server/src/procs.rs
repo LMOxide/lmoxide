@@ -530,7 +530,7 @@ fn finish_one(player: Id32, e: Event, l: Later) {
             let damage = crate::combat::damage_with_mod(template, upgrades, spell, ability_mod, level);
             crate::projectile::launch_visual(player, pf, item, speed, here, at);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs_f32(d / speed)).await;
+                tokio::time::sleep(crate::secs(d / speed)).await;
                 crate::npc::hit(player, attacker, spell, damage);
             });
         }

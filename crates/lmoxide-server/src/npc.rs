@@ -1039,7 +1039,7 @@ pub fn start() {
         crate::content::start();
     }
     info!(playfields = RESIDENTS.get().map_or(0, |r| r.len()), "NPCs read");
-    tokio::spawn(ai());
+    tokio::spawn(supervised_ai());
     tokio::spawn(regenerate());
 }
 
@@ -2018,7 +2018,7 @@ fn patrol(id: Id32, here: [f32; 3]) {
                 // legs it finished: on to the next point, from when it got there
                 let mut walk = npc.walk.unwrap_or(Walk { from: here, to: here, since: now, speed });
                 while walk.at(now).1 {
-                    let arrived = walk.since + Duration::from_secs_f32(distance(walk.from, walk.to) / speed);
+                    let arrived = walk.since + crate::secs(distance(walk.from, walk.to) / speed);
                     let after = (next + 1) % route.len();
                     walk = Walk { from: route[next], to: route[after], since: arrived.min(now), speed };
                     next = after;
@@ -2419,11 +2419,11 @@ pub fn charge(id: Id32, dir: [f32; 2], distance: f32, speed: f32) -> Option<Dura
         let here = npc.walk.take().map_or_else(|| *npc.pos.lock().unwrap(), |w| w.at(now).0);
         let to = [here[0] + dir[0] * distance, here[1], here[2] + dir[1] * distance];
         *npc.pos.lock().unwrap() = to;
-        let until = now + Duration::from_secs_f32(distance / speed.max(1.0));
+        let until = now + crate::secs(distance / speed.max(1.0));
         npc.busy_until = Some(npc.busy_until.map_or(until, |b| b.max(until)));
         (here, to)
     };
-    let took = Duration::from_secs_f32(distance / speed.max(1.0));
+    let took = crate::secs(distance / speed.max(1.0));
     world::send_playfield(id, false, world::Out::Records(vec![crate::dash::path_record(id, here, to, distance)]));
     tokio::spawn(async move {
         tokio::time::sleep(took + Duration::from_millis(100)).await;
@@ -2436,6 +2436,10 @@ pub fn charge(id: Id32, dir: [f32; 2], distance: f32, speed: f32) -> Option<Dura
 /// that far towards `from`, stopping short of it) at `speed` m/s; it stands still meanwhile.
 /// Enemies that never leave their spot (`stationary`: cannons, pods, eggs, the Kraken) don't move.
 pub fn knock(id: Id32, from: [f32; 3], distance: f32, towards: bool, speed: f32) -> bool {
+    // a caster's position comes from its client: a NaN one would become the enemy's
+    if !from.iter().chain([&distance, &speed]).all(|v| v.is_finite()) {
+        return false;
+    }
     let now = std::time::Instant::now();
     let (here, to, abort) = {
         let mut npcs = NPCS.lock().unwrap();
@@ -2446,7 +2450,7 @@ pub fn knock(id: Id32, from: [f32; 3], distance: f32, towards: bool, speed: f32)
         let step = if towards { -distance.min((d - MELEE_RANGE).max(0.0)) } else { distance };
         let to = [here[0] + dx / d * step, here[1], here[2] + dz / d * step];
         *npc.pos.lock().unwrap() = to;
-        let until = now + Duration::from_secs_f32(step.abs() / speed.max(1.0));
+        let until = now + crate::secs(step.abs() / speed.max(1.0));
         npc.busy_until = Some(npc.busy_until.map_or(until, |b| b.max(until)));
         // a knockback interrupts the action under way
         let abort = interrupt(id, npc);
@@ -2670,7 +2674,7 @@ fn strike(id: Id32, target: Id32, spell: u32, playfield: Pf) {
         }
         if let Some((item, speed)) = shot {
             crate::projectile::launch_visual(id, playfield, item, speed, from, to);
-            tokio::time::sleep(Duration::from_secs_f32(distance(from, to) / speed.max(0.1))).await;
+            tokio::time::sleep(crate::secs(distance(from, to) / speed.max(0.1))).await;
         }
         hit(id, target, spell, fight_damage(target));
     });
@@ -2861,6 +2865,20 @@ fn set_engaged(id: Id32, now: std::time::Instant) {
 }
 
 /// Chase the nearest player in range and fight it; walk home when there is none or it ran too far.
+/// Runs [`ai`], starting it again if it ever panics: it drives every enemy, pet and boss in
+/// every playfield, so one bad value must not freeze them all until a restart.
+async fn supervised_ai() {
+    loop {
+        match tokio::spawn(ai()).await {
+            Ok(()) => return,
+            Err(e) => {
+                tracing::error!("NPC AI stopped ({e}), starting it again");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
 async fn ai() {
     let mut tick = tokio::time::interval(TICK);
     // playfields that emptied and when, until they are unloaded
@@ -3182,7 +3200,7 @@ mod tests {
         assert_eq!(NPCS.lock().unwrap()[&id].patrol.map(|p| p.0), Some(0));
         // pretend it set out long enough ago to have walked past point 1
         let speed = PATROL_SPEED * 2.1;
-        let back = Duration::from_secs_f32((0.2 + 3.0 + 1.0) / speed);
+        let back = crate::secs((0.2 + 3.0 + 1.0) / speed);
         if let Some(npc) = NPCS.lock().unwrap().get_mut(&id) {
             let w = npc.walk.as_mut().unwrap();
             w.since -= back;

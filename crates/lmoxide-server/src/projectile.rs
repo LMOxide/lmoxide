@@ -207,7 +207,7 @@ pub fn aim_at(target: Id32, from: [f32; 3], speed: f32, shots: Shots) -> Option<
             let mut at = now;
             for _ in 0..LEAD_ROUNDS {
                 let t = (horizontal(from, at) / speed.max(0.1)).min(MAX_LEAD);
-                at = crate::npc::position_after(target, Duration::from_secs_f32(t))?;
+                at = crate::npc::position_after(target, crate::secs(t))?;
             }
             Some(at)
         }
@@ -580,7 +580,7 @@ fn send(
         return;
     }
     // a lobbed shot that no report ended lands then
-    let lifetime = Duration::from_secs_f32(reach / p.speed.max(0.1) + LANDING_GRACE);
+    let lifetime = crate::secs(reach / p.speed.max(0.1) + LANDING_GRACE);
     tokio::spawn(async move {
         tokio::time::sleep(lifetime).await;
         land(id, None, None);
@@ -729,7 +729,7 @@ pub fn launch_visual(caster: Id32, playfield: Pf, item: u32, speed: f32, from: [
     let records = vec![create_game_object(id, playfield, start), full_update(id, &p, caster, None, 0, start, to, playfield, 0)];
     world::send_playfield(caster, true, world::Out::Records(records));
     let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-    let flight = Duration::from_secs_f32((dx * dx + dz * dz).sqrt() / speed.max(0.1) + 0.5);
+    let flight = crate::secs((dx * dx + dz * dz).sqrt() / speed.max(0.1) + 0.5);
     tokio::spawn(async move {
         tokio::time::sleep(flight).await;
         world::send_playfield(caster, true, world::Out::Records(vec![despawn_record(id)]));
@@ -824,7 +824,7 @@ pub fn launch_enemy(caster: Id32, playfield: Pf, spell: u32, item: u32, move_typ
     let records = vec![create_game_object(id, playfield, start), full_update(id, &p, caster, target, spell, start, end, playfield, 0)];
     world::send_playfield(caster, true, world::Out::Records(records));
     let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-    (id, Duration::from_secs_f32((dx * dx + dz * dz).sqrt() / speed.max(0.1)))
+    (id, crate::secs((dx * dx + dz * dz).sqrt() / speed.max(0.1)))
 }
 
 /// An enemy's projectile `id` (from `launch_enemy`) arrived: the hit, when it hit someone, else

@@ -603,7 +603,7 @@ async fn run_text(s: &Speaker, id: u32, send: &(dyn Fn(Vec<Bytes>) + Sync)) -> b
                 spawned.insert(alias.to_string(), tokio::time::Instant::now());
             }
             ["removecinematicactor", alias, ..] => records.push(actor(s.player, msg(Kind::RemoveActor, alias))),
-            ["delay", secs, ..] => tokio::time::sleep(Duration::from_secs_f32(secs.parse().unwrap_or(1.0))).await,
+            ["delay", secs, ..] => tokio::time::sleep(crate::secs(secs.parse().unwrap_or(1.0))).await,
             // tags, story goals, teleports, script steps
             _ => {
                 server_tag(s.player, &tag, &words);

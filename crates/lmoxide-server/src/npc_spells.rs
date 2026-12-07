@@ -349,7 +349,7 @@ fn animation_length(package: Option<u32>) -> Duration {
         let raw: HashMap<String, f32> = serde_json::from_str(include_str!("../../../data/effect_animation_lengths.json")).expect("effect_animation_lengths.json");
         raw.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect()
     });
-    package.and_then(|p| LENGTHS.get(&p)).map_or(Duration::ZERO, |s| Duration::from_secs_f32(*s))
+    package.and_then(|p| LENGTHS.get(&p)).map_or(Duration::ZERO, |s| crate::secs(*s))
 }
 
 /// How long a cast of the spell lasts, a channel's whole length even when the caster moves in
@@ -710,7 +710,7 @@ fn act(run: &Arc<Run>, id: u32, a: &Action, target: Target, depth: u32) {
                     for (p, pos) in hits {
                         // (each when the charge reaches them)
                         let along = (pos[0] - from[0]) * dir[0] + (pos[2] - from[2]) * dir[1];
-                        let (run, wait) = (run.clone(), Duration::from_secs_f32(along.max(0.0) / speed));
+                        let (run, wait) = (run.clone(), crate::secs(along.max(0.0) / speed));
                         tokio::spawn(async move {
                             tokio::time::sleep(wait).await;
                             if alive(&run) {
