@@ -51,7 +51,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 let claimed = r.u32()?;
                 let their_cookie = r.u32()?;
                 let extra = r.u32()?;
-                let ip_key = format!("ip:{}", conn.peer.ip());
+                let ip_key = crate::security::ip_key(conn.peer.ip());
                 let session = crate::state::or_log(crate::state::db().game_session_mode(their_cookie), "session", None);
                 let valid = crate::security::allowed(&ip_key) && session.as_ref().is_some_and(|(a, _)| *a == claimed);
                 let crash = method == agent::LOGIN_FROM_CRASH;

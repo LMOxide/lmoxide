@@ -248,7 +248,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
 /// reconnects at once, a few seconds before the player answers "relocate to a new server?"
 /// (LoginFromCrash), and it doesn't try again if refused.
 async fn chat_login(cookie: u32, peer: std::net::IpAddr, deadline: tokio::time::Instant) -> Option<u32> {
-    let ip_key = format!("ip:{peer}");
+    let ip_key = crate::security::ip_key(peer);
     if !crate::security::allowed(&ip_key) {
         warn!("chat login refused: too many failures from this address");
         return None;

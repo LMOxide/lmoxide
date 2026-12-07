@@ -407,7 +407,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 let version = r.string()?;
                 // `claimed` is the character: the login cookie's account must own it (an
                 // account's first character has the account's id)
-                let ip_key = format!("ip:{}", conn.peer.ip());
+                let ip_key = crate::security::ip_key(conn.peer.ip());
                 let session_mode = state::or_log(state::db().game_session_mode(cookie), "session", None);
                 let session = session_mode.as_ref().map(|(a, _)| *a);
                 let owner = state::or_log(state::db().character_account(claimed), "character", None).unwrap_or(claimed);

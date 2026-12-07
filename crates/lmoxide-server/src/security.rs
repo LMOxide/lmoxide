@@ -66,6 +66,18 @@ pub fn allowed_n(key: &str, max: usize) -> bool {
     ok
 }
 
+/// The lockout key of an address: IPv6 addresses by their /64 (one subscriber's whole range;
+/// counting each address apart would let one attacker rotate through 2^64 of them).
+pub fn ip_key(ip: std::net::IpAddr) -> String {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("ip:{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        v4 => format!("ip:{v4}"),
+    }
+}
+
 pub fn failed(key: &str) {
     let mut f = FAILURES.lock().unwrap();
     record_failure(&mut f, key, Instant::now());
@@ -77,7 +89,14 @@ fn record_failure(f: &mut HashMap<String, Vec<Instant>>, key: &str, now: Instant
     if f.len() >= SWEEP_AT && !f.contains_key(key) {
         f.retain(|_, times| times.last().is_some_and(|t| now.duration_since(*t) < WINDOW));
         if f.len() >= SWEEP_AT {
-            f.clear();
+            // still full of live keys (a flood of distinct ones): drop the quarter with the
+            // fewest and oldest failures. Not all of them: that would also forget the keys
+            // under real attack (an account's ceiling), which have many.
+            let mut keys: Vec<(usize, Instant, String)> = f.iter().map(|(k, t)| (t.len(), t.last().copied().unwrap_or(now), k.clone())).collect();
+            keys.sort_unstable();
+            for (_, _, k) in keys.into_iter().take(SWEEP_AT / 4) {
+                f.remove(&k);
+            }
         }
     }
     let times = f.entry(key.to_string()).or_default();
@@ -134,6 +153,30 @@ mod tests {
         record_failure(&mut f, "ip:new", now);
         assert_eq!(f.len(), 2);
         assert!(f.contains_key("ip:recent") && f.contains_key("ip:new"));
+    }
+
+    #[test]
+    fn a_full_map_keeps_the_keys_under_attack() {
+        let mut f = HashMap::new();
+        let now = Instant::now();
+        // an account with many recent failures, then a flood of distinct one-failure keys
+        f.insert("user:victim".to_string(), vec![now; MAX_ACCOUNT_FAILURES]);
+        for i in 0..SWEEP_AT + 10 {
+            record_failure(&mut f, &format!("ip:flood-{i}"), now);
+        }
+        assert!(f.len() < SWEEP_AT + 10, "bounded");
+        assert_eq!(f["user:victim"].len(), MAX_ACCOUNT_FAILURES, "the account's ceiling isn't forgotten");
+    }
+
+    #[test]
+    fn ipv6_addresses_count_by_their_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(ip_key(a), ip_key(b));
+        assert_ne!(ip_key(a), ip_key(c));
+        assert_eq!(ip_key("192.0.2.7".parse().unwrap()), "ip:192.0.2.7");
+        assert_eq!(ip_key("::ffff:192.0.2.7".parse().unwrap()), "ip:192.0.2.7");
     }
 
     #[test]
