@@ -320,8 +320,22 @@ pub fn run_cli_from(args: impl IntoIterator<Item = impl Into<std::ffi::OsString>
     let cli = Cli::parse_from(args);
     match cli.cmd {
         Some(cmd) => admin::run(cmd, &cli.storage),
-        None => tokio::runtime::Runtime::new()?.block_on(serve(cli.serve, cli.storage)),
+        None => run_to_end(serve(cli.serve, cli.storage)),
     }
+}
+
+/// How long a stopping server waits for work still running on tokio's blocking threads.
+pub const BLOCKING_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Runs `main` on a new runtime and returns its result without waiting for blocking work
+/// that is still running (client files being hashed, a git command). Dropping a runtime waits
+/// for that work with no time limit, so a stop during it hung until the process was killed.
+/// Players are disconnected and saved before `main` returns.
+pub fn run_to_end<T>(main: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let rt = tokio::runtime::Runtime::new()?;
+    let result = rt.block_on(main);
+    rt.shutdown_timeout(BLOCKING_GRACE);
+    result
 }
 
 /// Runs the game server until Ctrl-C or SIGTERM (characters of players online are saved).
@@ -463,4 +477,21 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_stop_doesnt_wait_for_blocking_work() {
+        let started = Instant::now();
+        let got = super::run_to_end(async {
+            // like hashing a client folder: still running when the server stops
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(30)));
+            Ok(7)
+        });
+        assert_eq!(got.unwrap(), 7);
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    }
 }
