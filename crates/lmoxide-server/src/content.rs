@@ -107,12 +107,30 @@ pub fn points() -> Vec<(String, u32, [f32; 3])> {
     v
 }
 
-/// `!point <name>`: a named point (marker) at `pos` facing `heading` in world `pf`'s content
-/// (its areas.json; the one of that name there is moved), tagged `review` for the world
-/// editor. What was saved.
+/// `!point <name>`: a named point (marker) at `pos` facing `heading` in world `pf`, saved in the
+/// world editor's working copy (its areas.json; the one of that name there is moved), tagged
+/// `review`. Never the played content: it gets there when the editor's changes are published.
+/// What was saved.
 pub fn save_point(pf: u32, name: &str, pos: [f32; 3], heading: f32, author: &str) -> Result<String, String> {
-    let dir = crate::gamedata::loaded_from().unwrap_or_else(|| crate::gamedata::dir(None));
-    let mut work = Work::open(&dir).map_err(|e| format!("{}: {e:#}", dir.display()))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let id = crate::editor::work(|work| put_point(work, pf, name, pos, heading, author, now))
+        .ok_or("this server has no world editor working copy (the world-editor mode, --editor-content-dir) to save points in")??;
+    let label = format!("{name} ({id})");
+    let mut saved = SAVED_POINTS.lock().unwrap();
+    saved.retain(|s| s.0 != label);
+    saved.push((label, pf, pos));
+    info!(playfield = pf, point = %id, ?pos, heading, "named point saved");
+    Ok(format!(
+        "saved {id} at {:.2} {:.2} {:.2}, facing {:.0}° (0 north, 90 east), in the world editor's working copy (tagged review)",
+        pos[0],
+        pos[1],
+        pos[2],
+        heading.to_degrees()
+    ))
+}
+
+/// Puts `!point` marker `name` into `work`: the area id.
+fn put_point(work: &mut Work, pf: u32, name: &str, pos: [f32; 3], heading: f32, author: &str, now: u64) -> Result<String, String> {
     let existing = work
         .shown_in_world(RecordKind::Area, pf)
         .into_iter()
@@ -126,14 +144,8 @@ pub fn save_point(pf: u32, name: &str, pos: [f32; 3], heading: f32, author: &str
         "source": "surveyed", "tags": ["review"],
         "comment": "Saved in game with !point.",
     });
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     work.put(record, author, now).map_err(|e| format!("{e:?}"))?;
-    let label = format!("{name} ({id})");
-    let mut saved = SAVED_POINTS.lock().unwrap();
-    saved.retain(|s| s.0 != label);
-    saved.push((label, pf, pos));
-    info!(playfield = pf, point = %id, ?pos, heading, "named point saved");
-    Ok(format!("saved {id} at {:.2} {:.2} {:.2}, facing {:.0}° (0 north, 90 east); in the content from the next start", pos[0], pos[1], pos[2], heading.to_degrees()))
+    Ok(id)
 }
 
 // ------------------------------------------------------------------ control routes
@@ -235,4 +247,35 @@ async fn reject(headers: HeaderMap, UrlPath((owner, name)): UrlPath<(String, Str
     let reason = body.and_then(|b| b.0.reason).filter(|r| !r.trim().is_empty());
     let branch = format!("contrib/{owner}/{name}");
     Ok(Json(crate::editor::review(move |ed| crate::editor::reject_branch(ed, &branch, &by, reason)).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `!point` needs the world editor's working copy: without one it saves nothing (it used to
+    /// write into the played content).
+    #[test]
+    fn points_need_the_working_copy() {
+        let err = save_point(1200, "nowhere", [0.0; 3], 0.0, "tester").unwrap_err();
+        assert!(err.contains("working copy"), "{err}");
+    }
+
+    #[test]
+    fn points_go_into_the_working_copy() {
+        let dir = std::env::temp_dir().join(format!("lmoxide-point-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("worlds/1200-hub")).unwrap();
+        let put = |rel: &str, v: Value| std::fs::write(dir.join(rel), serde_json::to_string(&v).unwrap()).unwrap();
+        put("content.json", json!({ "format": 1, "reference": "../data" }));
+        put("worlds/1200-hub/world.json", json!({ "id": "world/hub", "playfield": 1200 }));
+        put("worlds/1200-hub/areas.json", json!({ "areas": [] }));
+        let mut work = Work::open(&dir).unwrap();
+        let id = put_point(&mut work, 1200, "Pad", [1.0, 2.0, 3.0], 0.5, "tester", 1).unwrap();
+        // the same name again moves it
+        assert_eq!(put_point(&mut work, 1200, "pad", [4.0, 2.0, 3.0], 0.5, "tester", 2).unwrap(), id);
+        let areas = std::fs::read_to_string(dir.join("worlds/1200-hub/areas.json")).unwrap();
+        assert!(areas.contains(&id) && areas.contains("review") && areas.contains("4.0"), "{areas}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
