@@ -1484,6 +1484,12 @@ pub fn is_summon(spell: u32) -> bool {
     SUMMONS.contains_key(&spell)
 }
 
+/// Whether minifigure `template` casts summon `spell` (one of its spells, upgrade abilities or
+/// their shortcut overrides: what the client learns for it).
+pub fn summons_with(template: u32, spell: u32) -> bool {
+    is_summon(spell) && crate::collection::spells_to_learn(template).contains(&spell)
+}
+
 /// `owner` casts summon `spell` at `pos`: a pet that follows them and fights for a while.
 pub fn summon(owner: Id32, playfield: Pf, spell: u32, pos: [f32; 3]) {
     let Some(def) = SUMMONS.get(&spell).and_then(|v| serde_json::from_value::<SummonDef>(v.clone()).ok()) else {
@@ -3098,6 +3104,23 @@ pub fn remove_test_enemy(id: Id32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every summon is cast by some minifigure, so refusing summons the active minifigure
+    /// doesn't cast refuses no legitimate one; another minifigure's summon is refused.
+    #[test]
+    fn summons_belong_to_minifigures() {
+        let minifigs = crate::collection::all_minifigures();
+        let mut owner = None;
+        for &spell in SUMMONS.keys() {
+            let by: Vec<u32> = minifigs.iter().copied().filter(|&t| summons_with(t, spell)).collect();
+            assert!(!by.is_empty(), "summon {spell} isn't cast by any minifigure");
+            owner.get_or_insert((spell, by));
+        }
+        let (spell, by) = owner.expect("some summon");
+        let other = minifigs.iter().copied().find(|t| !by.contains(t)).expect("a minifigure without it");
+        assert!(!summons_with(other, spell));
+        assert!(!summons_with(by[0], 1), "not a summon");
+    }
 
     #[test]
     fn actors_on_their_markers() {

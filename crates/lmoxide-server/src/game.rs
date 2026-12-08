@@ -62,7 +62,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
     let facing = Arc::new(Mutex::new(heading));
     // held charge abilities by command client id, fired on release
     let mut charges: HashMap<u32, Charge> = HashMap::new();
-    let mut last_summon: Option<(u32, std::time::Instant)> = None;
+    let mut summon_recharge = SummonRecharge::default();
     // the last charge fired automatically, and when the client last re-sent it since (see
     // CHARGE_RECAST_GAP)
     let auto_fired: Arc<Mutex<Option<(u32, std::time::Instant)>>> = Arc::new(Mutex::new(None));
@@ -942,11 +942,12 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                                     if crate::npc::is_summon(spell) {
                                         // The client re-sends the cast while the button is held;
                                         // the original server's recharge stopped that. Refuse
-                                        // repeats for a moment.
-                                        if last_summon.is_some_and(|(s, t): (u32, std::time::Instant)| s == spell && t.elapsed() < SUMMON_RECHARGE) {
+                                        // repeats for a moment (each summon recharges on its
+                                        // own), and summons the active minifigure doesn't cast.
+                                        let castable = me.team.first().is_some_and(|&(_, t)| crate::npc::summons_with(t, spell));
+                                        if !castable || !summon_recharge.start(spell, std::time::Instant::now()) {
                                             refused = true;
                                         } else {
-                                            last_summon = Some((spell, std::time::Instant::now()));
                                             let at = ground.unwrap_or_else(|| *pos.lock().unwrap());
                                             crate::npc::summon(h.identity, place, spell, at);
                                         }
@@ -3672,8 +3673,27 @@ const BCC_COMMAND_SUCCEEDED: u8 = 4;
 const BCC_COMMAND_FAILED: u8 = 5;
 /// Client -> server: a held ability was released (MagicCommand_c::FinishChannel).
 const BCC_FINISH_CHANNEL: u8 = 20;
-/// A charge nobody released (lost focus...) fires after this long.
+/// How long after a summon the same summon is refused (see `SummonRecharge`).
 const SUMMON_RECHARGE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// When each summon was last cast. A summon is refused while its own recharge runs, so
+/// alternating two summons doesn't get around it.
+#[derive(Default)]
+struct SummonRecharge(HashMap<u32, std::time::Instant>);
+
+impl SummonRecharge {
+    /// Starts `spell`'s recharge at `now`, or false while it still runs.
+    fn start(&mut self, spell: u32, now: std::time::Instant) -> bool {
+        self.0.retain(|_, t| now.saturating_duration_since(*t) < SUMMON_RECHARGE);
+        if self.0.contains_key(&spell) {
+            return false;
+        }
+        self.0.insert(spell, now);
+        true
+    }
+}
+
+/// A charge nobody released (lost focus...) fires after this long.
 const CHARGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 /// How long a fully charged ability is held before it fires by itself (assumed; see
 /// docs/TUNABLES.md).
@@ -4010,6 +4030,19 @@ fn own_record(identity: Id32, character: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Alternating two summons doesn't get around the recharge; each recharges on its own.
+    #[test]
+    fn summon_recharge_per_spell() {
+        let mut r = SummonRecharge::default();
+        let t0 = std::time::Instant::now();
+        assert!(r.start(1, t0));
+        assert!(r.start(2, t0));
+        assert!(!r.start(1, t0 + std::time::Duration::from_millis(100)), "A, B, A");
+        assert!(!r.start(2, t0 + std::time::Duration::from_millis(200)), "A, B, A, B");
+        assert!(r.start(1, t0 + SUMMON_RECHARGE));
+        assert!(r.start(2, t0 + SUMMON_RECHARGE));
+    }
 
     #[test]
     fn editor_characters_need_an_editor_login() {
