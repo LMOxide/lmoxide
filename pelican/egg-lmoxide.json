@@ -1,0 +1,278 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PANEL",
+    "meta": {
+        "version": "PLCN_v3",
+        "update_url": null
+    },
+    "exported_at": "2026-12-08T00:00:00+00:00",
+    "name": "LMOxide",
+    "author": "eggs@example.com",
+    "uuid": "fad9c3b3-210b-4180-93a6-78d9cfa46c5d",
+    "description": "LMOxide, a LEGO Minifigures Online server: game server, API and patch server in one process. Installs the official release tarball. The primary allocation is the Progression universe port; territory, game, chat, Maxxed, World Editor and HTTP ports each need an allocation too.",
+    "tags": [
+        "lego",
+        "minifigures-online",
+        "mmo"
+    ],
+    "features": [],
+    "docker_images": {
+        "Debian 13": "ghcr.io/pelican-eggs/yolks:debian"
+    },
+    "file_denylist": [],
+    "startup_commands": {
+        "Default": "LMOXIDE_CONTENT_DIR=/home/container/content LMOXIDE_REFERENCE_DIR=/home/container/reference RUST_LOG={{RUST_LOG}} ./bin/lmoxide --config lmoxide.toml"
+    },
+    "config": {
+        "files": "{\n    \"lmoxide.toml\": {\n        \"parser\": \"file\",\n        \"find\": {\n            \"public_host\": \"public_host = \\\"{{server.environment.PUBLIC_HOST}}\\\"\",\n            \"http.bind\": \"http.bind = \\\"0.0.0.0:{{server.environment.HTTP_PORT}}\\\"\",\n            \"game.modes\": \"game.modes = \\\"progression:{{server.allocations.default.port}},maxed:{{server.environment.MAXED_PORT}},world-editor:{{server.environment.EDITOR_PORT}}\\\"\",\n            \"game.territory-port\": \"game.territory-port = {{server.environment.TERRITORY_PORT}}\",\n            \"game.game-port\": \"game.game-port = {{server.environment.GAME_PORT}}\",\n            \"game.chat-port\": \"game.chat-port = {{server.environment.CHAT_PORT}}\",\n            \"game.play-gm-level\": \"game.play-gm-level = {{server.environment.PLAY_GM_LEVEL}}\",\n            \"game.auto-register\": \"game.auto-register = {{server.environment.AUTO_REGISTER}}\",\n            \"api.registration\": \"api.registration = \\\"{{server.environment.REGISTRATION}}\\\"\",\n            \"api.trust-forwarded-for\": \"api.trust-forwarded-for = {{server.environment.TRUST_FORWARDED_FOR}}\",\n            \"patch.server-name\": \"patch.server-name = \\\"{{server.environment.SERVER_NAME}}\\\"\",\n            \"patch.client-dir\": \"patch.client-dir = \\\"{{server.environment.WINDOWS_CLIENT_DIR}}\\\"\",\n            \"patch.linux-client-dir\": \"patch.linux-client-dir = \\\"{{server.environment.LINUX_CLIENT_DIR}}\\\"\",\n            \"patch.public-http-port\": \"patch.public-http-port = {{server.environment.PUBLIC_HTTP_PORT}}\"\n        }\n    }\n}",
+        "startup": "{\n    \"done\": \"http: API, patch server\"\n}",
+        "logs": "[]",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# LMOxide install script for Pelican.\n# Runs in ghcr.io/pelican-eggs/installers:debian with the server's files at /mnt/server.\n# Downloads the release tarball (bin/, content/, reference/, linux-overlay/), checks it\n# against the release's SHA256SUMS and writes lmoxide.toml once. data/ is never touched.\nset -euo pipefail\n\nREPO=\"LMOxide/lmoxide\"\n\nmkdir -p /mnt/server\ncd /mnt/server\n\nif [ -z \"${LMOXIDE_VERSION:-}\" ] || [ \"${LMOXIDE_VERSION}\" == \"latest\" ]; then\n    TAG=$(curl -fsSL \"https://api.github.com/repos/${REPO}/releases/latest\" | jq -r '.tag_name')\nelse\n    TAG=\"v${LMOXIDE_VERSION#v}\"\nfi\nif [ -z \"${TAG}\" ] || [ \"${TAG}\" == \"null\" ]; then\n    echo \"Could not determine the LMOxide release to install\"\n    exit 1\nfi\nVER=\"${TAG#v}\"\nASSET=\"lmoxide-${VER}-x86_64-linux.tar.gz\"\nBASE=\"https://github.com/${REPO}/releases/download/${TAG}\"\necho \"Installing LMOxide ${TAG}\"\n\n# work in the server folder: the installer's /tmp is a small tmpfs (100 MB by default)\nWORK=/mnt/server/.install-tmp\nrm -rf \"${WORK}\"\nmkdir -p \"${WORK}\"\ncurl -fSL --retry 3 -o \"${WORK}/${ASSET}\" \"${BASE}/${ASSET}\"\ncurl -fsSL --retry 3 -o \"${WORK}/SHA256SUMS\" \"${BASE}/SHA256SUMS\"\n(cd \"${WORK}\" && grep \" ${ASSET}\\$\" SHA256SUMS | sha256sum -c -)\n\n# program files are replaced on every install; data/ and lmoxide.toml are kept\nrm -rf bin content reference linux-overlay\ntar xzf \"${WORK}/${ASSET}\" --strip-components=1 -C /mnt/server\nchmod 0755 bin/*\nmkdir -p data patchers clients/windows clients/linux\necho \"${TAG}\" > .lmoxide-version\n\nif [ ! -f lmoxide.toml ]; then\ncat > lmoxide.toml <<'EOF'\n# LMOxide config for Pelican. These lines are rewritten from the server's Startup\n# variables and allocations at every start, so change them in the panel: public_host,\n# http.bind, game.modes, game.territory-port, game.game-port, game.chat-port,\n# game.play-gm-level, game.auto-register, api.registration, api.trust-forwarded-for,\n# patch.server-name, patch.client-dir, patch.linux-client-dir, patch.public-http-port.\n# Everything else is yours to change (lmoxide.example.toml lists the options).\n# The keys are dotted (game.x = ...) on purpose: don't add [game]/[api]/[patch]/[http] tables.\n\ndata_dir = \"/home/container/data\"\npublic_host = \"127.0.0.1\"\n\nhttp.bind = \"0.0.0.0:8080\"\n\ngame.bind = \"0.0.0.0\"\ngame.modes = \"progression:7100,maxed:7103,world-editor:7104\"\ngame.territory-port = 7101\ngame.game-port = 7102\ngame.chat-port = 7200\ngame.editor-content-dir = \"/home/container/data/content-work\"\ngame.content-queue = \"/home/container/data/content-queue\"\ngame.play-gm-level = 0\ngame.auto-register = false\ngame.default-gm-level = 0\n\napi.registration = \"closed\"\napi.trust-forwarded-for = false\n\npatch.server-name = \"LMOxide\"\npatch.client-dir = \"/home/container/clients/windows\"\npatch.linux-client-dir = \"/home/container/clients/linux\"\npatch.linux-overlay-dir = \"/home/container/linux-overlay\"\npatch.public-http-port = 8080\npatch.patcher-dir = \"/home/container/patchers\"\npatch.upstream = \"http://update.lego.funcom.com/legoupm\"\nEOF\nfi\n\nrm -rf \"${WORK}\"\necho \"-----------------------------------------\"\necho \"LMOxide ${TAG} installed.\"\necho \"Put the game client folders in clients/windows and clients/linux, or point\"\necho \"WINDOWS_CLIENT_DIR / LINUX_CLIENT_DIR at read-only mounts.\"\necho \"-----------------------------------------\"\n",
+            "container": "ghcr.io/pelican-eggs/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Server version",
+            "description": "Release to install from github.com/LMOxide/lmoxide/releases (for example 0.1.8), or latest. Reinstall the server to change it; data/ and lmoxide.toml are kept.",
+            "env_variable": "LMOXIDE_VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "max:32"
+            ],
+            "sort": 1
+        },
+        {
+            "name": "Public host",
+            "description": "Host name or IP players reach the game and HTTP ports at.",
+            "env_variable": "PUBLIC_HOST",
+            "default_value": "127.0.0.1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "max:255"
+            ],
+            "sort": 2
+        },
+        {
+            "name": "Server name",
+            "description": "Name the patcher shows.",
+            "env_variable": "SERVER_NAME",
+            "default_value": "LMOxide",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "max:64"
+            ],
+            "sort": 3
+        },
+        {
+            "name": "Registration",
+            "description": "Who may create accounts: open (anyone, POST /v1/auth/register), discord (only the Discord bot) or closed (only admins).",
+            "env_variable": "REGISTRATION",
+            "default_value": "closed",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "in:open,discord,closed"
+            ],
+            "sort": 4
+        },
+        {
+            "name": "Auto register",
+            "description": "LAN convenience: a login with an unknown name creates the account. Leave false on a public server.",
+            "env_variable": "AUTO_REGISTER",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "in:true,false"
+            ],
+            "sort": 5
+        },
+        {
+            "name": "Play GM level",
+            "description": "Who may play Progression and Maxxed: 0 everyone, 1 alpha testers and staff, up to 4 admins.",
+            "env_variable": "PLAY_GM_LEVEL",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "integer",
+                "between:0,4"
+            ],
+            "sort": 6
+        },
+        {
+            "name": "Territory port",
+            "description": "Territory server port (needs an allocation).",
+            "env_variable": "TERRITORY_PORT",
+            "default_value": "7101",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "integer",
+                "between:1024,65535"
+            ],
+            "sort": 7
+        },
+        {
+            "name": "Game port",
+            "description": "Game server port (needs an allocation).",
+            "env_variable": "GAME_PORT",
+            "default_value": "7102",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "integer",
+                "between:1024,65535"
+            ],
+            "sort": 8
+        },
+        {
+            "name": "Chat port",
+            "description": "Chat server port (needs an allocation).",
+            "env_variable": "CHAT_PORT",
+            "default_value": "7200",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "integer",
+                "between:1024,65535"
+            ],
+            "sort": 9
+        },
+        {
+            "name": "Maxxed universe port",
+            "description": "Universe port of the Maxxed game mode (needs an allocation).",
+            "env_variable": "MAXED_PORT",
+            "default_value": "7103",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "integer",
+                "between:1024,65535"
+            ],
+            "sort": 10
+        },
+        {
+            "name": "World Editor universe port",
+            "description": "Universe port of the World Editor game mode (needs an allocation).",
+            "env_variable": "EDITOR_PORT",
+            "default_value": "7104",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "integer",
+                "between:1024,65535"
+            ],
+            "sort": 11
+        },
+        {
+            "name": "HTTP port",
+            "description": "API (/v1/...) and patch server port (needs an allocation).",
+            "env_variable": "HTTP_PORT",
+            "default_value": "8080",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "integer",
+                "between:1024,65535"
+            ],
+            "sort": 12
+        },
+        {
+            "name": "Public HTTP port",
+            "description": "The HTTP port the game client and patchers are told to use: the HTTP port, or 80 when a reverse proxy serves the patch paths on port 80.",
+            "env_variable": "PUBLIC_HTTP_PORT",
+            "default_value": "8080",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "integer",
+                "between:1,65535"
+            ],
+            "sort": 13
+        },
+        {
+            "name": "Trust X-Forwarded-For",
+            "description": "true only behind a reverse proxy that sets X-Forwarded-For.",
+            "env_variable": "TRUST_FORWARDED_FOR",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "in:true,false"
+            ],
+            "sort": 14
+        },
+        {
+            "name": "Windows client folder",
+            "description": "The Windows game client the patch server serves. Upload it to clients/windows or point this at a read-only Pelican mount.",
+            "env_variable": "WINDOWS_CLIENT_DIR",
+            "default_value": "/home/container/clients/windows",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "max:255"
+            ],
+            "sort": 15
+        },
+        {
+            "name": "Linux client folder",
+            "description": "The Linux game client the patch server serves. Upload it to clients/linux or point this at a read-only Pelican mount.",
+            "env_variable": "LINUX_CLIENT_DIR",
+            "default_value": "/home/container/clients/linux",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "max:255"
+            ],
+            "sort": 16
+        },
+        {
+            "name": "Log level",
+            "description": "RUST_LOG filter (info, debug, ...).",
+            "env_variable": "RUST_LOG",
+            "default_value": "info",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": [
+                "required",
+                "string",
+                "max:128"
+            ],
+            "sort": 17
+        }
+    ]
+}
