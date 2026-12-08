@@ -252,7 +252,13 @@ pub fn run_cli_from(args: impl IntoIterator<Item = impl Into<std::ffi::OsString>
             println!("{}", openapi().1.to_pretty_json()?);
             Ok(())
         }
-        None => tokio::runtime::Runtime::new()?.block_on(serve(cli.cfg, Arc::new(open_db()?))),
+        None => {
+            let rt = tokio::runtime::Runtime::new()?;
+            let result = rt.block_on(serve(cli.cfg, Arc::new(open_db()?)));
+            // a database call still running on a blocking thread doesn't hold the exit
+            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            result
+        }
     }
 }
 

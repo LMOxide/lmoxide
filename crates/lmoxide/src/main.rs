@@ -95,7 +95,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let text = std::fs::read_to_string(&cli.config).with_context(|| format!("reading {}", cli.config.display()))?;
     let file: File = toml::from_str(&text).with_context(|| format!("{}", cli.config.display()))?;
-    tokio::runtime::Runtime::new()?.block_on(run(file))
+    lmoxide_server::run_to_end(run(file))
 }
 
 /// A config table as command line options: `key = "v"` → `--key=v`, `key = true` → `--key`
