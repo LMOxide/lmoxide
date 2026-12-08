@@ -315,9 +315,13 @@ pub struct Commit {
     pub after: Option<Value>,
 }
 
-/// The commits that changed a record (newest first, at most `limit`), with the record before
-/// and after each.
+/// The most commits [`history`] gives (each takes two `git show`).
+pub const MAX_HISTORY: usize = 200;
+
+/// The commits that changed a record (newest first, at most `limit`, at most [`MAX_HISTORY`]),
+/// with the record before and after each.
 pub fn history(work: &Work, key: &Key, limit: usize) -> anyhow::Result<Vec<Commit>> {
+    let limit = limit.min(MAX_HISTORY);
     let dir = work.dir();
     let Some(file) = work.get(key).map(|e| e.file.clone()) else {
         return Ok(Vec::new());
