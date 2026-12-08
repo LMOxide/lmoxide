@@ -37,6 +37,9 @@ pub enum Error {
     /// Something already exists or is taken (a linked Discord account, ...).
     #[error("{0}")]
     Conflict(String),
+    /// Too many of something too fast (friend requests, ...): try again later.
+    #[error("{0}")]
+    TooMany(String),
     #[error("username already taken")]
     UsernameTaken,
     /// Another account has a character with this name.
@@ -71,6 +74,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0016_character_names.sql"),
     include_str!("../migrations/0017_account_friends.sql"),
     include_str!("../migrations/0018_account_friend_pairs.sql"),
+    include_str!("../migrations/0019_friend_request_history.sql"),
 ];
 
 pub struct Db {

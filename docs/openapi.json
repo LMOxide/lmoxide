@@ -1681,7 +1681,7 @@
             }
           },
           "409": {
-            "description": "Already friends or already asked",
+            "description": "Already friends, already asked, or too many requests waiting",
             "content": {
               "application/json": {
                 "schema": {
@@ -1692,6 +1692,16 @@
           },
           "422": {
             "description": "Yourself",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many accounts asked this hour",
             "content": {
               "application/json": {
                 "schema": {

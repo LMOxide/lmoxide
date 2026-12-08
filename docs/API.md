@@ -77,11 +77,11 @@ Errors are `{"error": {"code": "...", "message": "..."}}` with codes such as `un
 | POST | `/v1/me/command` | session | `{command}`: a test command run as one's own character, as if typed in chat; the game server decides by GM level (alpha testers have some, contributors all) → `{affected, replies}` |
 | POST | `/v1/me/discord` | session | `{code}`: a `link` code from the Discord bot links the account to that Discord account → `Account`; 401 `bad_code`, 409 when either is linked already |
 | GET | `/v1/me/friends` | session | account friends and requests either way: `[{account_id, username, state: friends\|incoming\|outgoing, requested_at, accepted_at}]` (below) |
-| POST | `/v1/me/friends` | session | `{username}`: ask that account → 201 `AccountFriend` (`outgoing`; `friends` at once if they had asked you); 404, 409 already friends or asked, 422 yourself |
+| POST | `/v1/me/friends` | session | `{username}`: ask that account → 201 `AccountFriend` (`outgoing`; `friends` at once if they had asked you); 404, 409 already friends or asked (or 25 requests already waiting), 422 yourself, 429 more than 10 new accounts asked this hour |
 | POST | `/v1/me/friends/{account_id}/accept` | session | accept their request → `AccountFriend`; 404 when they didn't ask |
 | POST | `/v1/me/friends/{account_id}/reject` | session | turn it down (deleted; they may ask again) |
 | DELETE | `/v1/me/friends/{account_id}` | session | stop being friends (the characters' friendships it made go too; ones they had before or made in game stay) or withdraw a request |
-| GET | `/v1/discord/friend-requests` | discord | requests waiting for a target linked to Discord that the bot hasn't sent: `[{requester_id, requester_username, target_id, target_username, discord_id, requested_at}]`, oldest first |
+| GET | `/v1/discord/friend-requests` | discord | requests waiting for a target linked to Discord that the bot hasn't sent (and hasn't sent for the same pair in the last 24 h, even if withdrawn and asked again): `[{requester_id, requester_username, target_id, target_username, discord_id, requested_at}]`, oldest first |
 | POST | `/v1/discord/friend-requests/{requester_id}/{target_id}/notified` | discord | the bot sent it (not listed again); 404 when no such request waits |
 | GET | `/v1/discord/links` | discord | linked accounts: `[{discord_id, account_id, username, gm_level, banned}]` |
 | GET | `/v1/discord/links/{discord_id}` | discord | one of them, or 404 |
