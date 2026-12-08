@@ -46,7 +46,7 @@ An account's GM level decides what it may do, in game and through the API. The d
 |---|---|---|
 | 0 | player | plays (unless `--play-gm-level` is 1), its own account in the web UI |
 | 1 | alpha tester | the Progression and Maxxed modes even with `--play-gm-level 1`; the testers' test commands, in chat or from the dev UI's debugger on their own character: teleporting (`!tp`, `!goto`, `!move`, ...), test scenarios, `!own` any minifigure, `!dialog`, achievements (`!ach`, `!count`, `!defeat`), `!anim`, `!skin`, `!state` and the Quick section (`!revive`, `!smash`, `!xp`, `!stars`, puzzles) |
-| 2 | contributor | the World Editor mode and its API routes; every test command; the client's full GM stat (god camera, flying and the other GM hotkeys) |
+| 2 | contributor | the World Editor mode and its API routes; every test command (in the Progression and Maxxed modes' copies, those that reach other players or shared state need admin: `!instance`, `!aim`, `!team`, `!spawn`, `!script`, `!wall`, `!keygate`; and `!instance`/`!goto player` go only into copies the caller could join); the client's full GM stat (god camera, flying and the other GM hotkeys) |
 | 3 | moderator | the API's `moderate` scope: kick, ban, broadcast, instances |
 | 4 | admin | the `admin` scope: accounts, keys, the audit log, commands on other players, renaming characters (`!rename`, `PATCH /v1/characters/{id}`); no wait between changes of their own username |
 
