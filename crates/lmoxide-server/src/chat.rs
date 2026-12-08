@@ -59,6 +59,12 @@ const MAX_LINE: usize = 8 * 1024;
 const MAX_QUEUED_LINES: usize = 1024;
 /// Channels one connection may be in.
 const MAX_JOINED: usize = 32;
+/// Messages a connection may send: a burst of this many, refilled at [`MESSAGES_PER_SECOND`]
+/// (each is copied to everyone in the channel; past it they're dropped, not relayed).
+const MESSAGE_BURST: f32 = 10.0;
+const MESSAGES_PER_SECOND: f32 = 5.0;
+/// The longest message text relayed to others (the client's chat box takes far less).
+const MAX_TEXT: usize = 512;
 /// How long a connection may take to log in (`PASS`).
 const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -118,6 +124,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
     let mut login = None;
     let mut account = None;
     let mut nick = String::new();
+    let mut budget = Budget::new();
     // a player this server sent to the peer server: its chat goes there (switch.rs)
     loop {
         tokio::select! {
@@ -126,7 +133,12 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
             }
             line = lines.next() => {
                 let Some(line) = line.transpose()? else { break };
-                debug!(%line, "<-");
+                // (not the PASS cookie: it logs a player in)
+                if line.get(..5).is_some_and(|c| c.eq_ignore_ascii_case("PASS ")) {
+                    debug!("<- PASS …");
+                } else {
+                    debug!(%line, "<-");
+                }
                 if let Some(l) = login {
                     account = Some(crate::sessions::character_of(l));
                 }
@@ -152,16 +164,39 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
                             warn!(len = wanted.len(), "chat: NICK refused, not a plain nick");
                             break;
                         }
+                        if let Some(a) = account
+                            && names_another(a, login, wanted)
+                        {
+                            warn!(%wanted, "chat: NICK refused, another character's name");
+                            break;
+                        }
+                        // a change after USER: the same checks as at USER, and tells follow it
+                        if let Some(a) = account
+                            && NICKS.lock().unwrap().contains_key(&a)
+                        {
+                            if nick_taken(a, wanted) {
+                                warn!(%wanted, "chat: NICK refused, in use by another character");
+                                break;
+                            }
+                            NICKS.lock().unwrap().insert(a, wanted.clone());
+                        }
                         nick = wanted.to_string();
                         info!(%nick, "chat nick");
                     }
                     "USER" => {
-                        // tells go by nick: one character's only
+                        // tells go by nick: one character's only. A character whose name it is
+                        // takes it back from one that registered it first (squatting).
                         if let Some(a) = account
                             && nick_taken(a, &nick)
                         {
-                            warn!(%nick, "chat: nick in use by another character, refused");
-                            break;
+                            if crate::sessions::character_named(name_part(&nick)).is_some_and(|c| ours(c, a, login)) {
+                                let mut nicks = NICKS.lock().unwrap();
+                                nicks.retain(|&other, n| other == a || !n.eq_ignore_ascii_case(&nick));
+                                warn!(%nick, "chat: nick taken back from another character");
+                            } else {
+                                warn!(%nick, "chat: nick in use by another character, refused");
+                                break;
+                            }
                         }
                         send(&mut wr, &format!(":lmo 001 {nick} :Welcome to LEGO Minifigures Online")).await?;
                         if let Some(a) = account {
@@ -196,7 +231,18 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
                         let target = target.split_whitespace().next().unwrap_or("");
                         // (a line ends at \n; a \r inside one would end it early for others)
                         let text = &text.replace('\r', " ");
-                        info!(%nick, %target, %text, "chat message");
+                        if !budget.take() {
+                            debug!(%nick, "chat: message dropped, sending too fast");
+                            continue;
+                        }
+                        // relayed lines are short; a long one is cut on a character boundary
+                        let text = &text[..text.floor_char_boundary(MAX_TEXT)];
+                        // (tells are private: not their text)
+                        if target.starts_with('#') {
+                            debug!(%nick, %target, %text, "chat message");
+                        } else {
+                            debug!(%nick, %target, len = text.len(), "chat tell");
+                        }
                         if let Some(a) = account
                             && crate::devcmd::is_command(text)
                         {
@@ -248,7 +294,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
 /// reconnects at once, a few seconds before the player answers "relocate to a new server?"
 /// (LoginFromCrash), and it doesn't try again if refused.
 async fn chat_login(cookie: u32, peer: std::net::IpAddr, deadline: tokio::time::Instant) -> Option<u32> {
-    let ip_key = format!("ip:{peer}");
+    let ip_key = crate::security::ip_key(peer);
     if !crate::security::allowed(&ip_key) {
         warn!("chat login refused: too many failures from this address");
         return None;
@@ -311,10 +357,65 @@ fn one_word(nick: &str) -> String {
     nick.split_whitespace().collect::<Vec<_>>().join("_")
 }
 
+/// A token bucket for one connection's messages.
+struct Budget {
+    tokens: f32,
+    at: std::time::Instant,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Budget { tokens: MESSAGE_BURST, at: std::time::Instant::now() }
+    }
+
+    /// Takes one message's token, if there is one.
+    fn take(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.at).as_secs_f32() * MESSAGES_PER_SECOND).min(MESSAGE_BURST);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Names only the server's own lines use (`:Server!u@...`, the echo bot): no client may take
+/// them, or its lines would read as the server's.
+const RESERVED_NICKS: &[&str] = &["server", "bot", "lmo", "system"];
+
+/// The name part of a nick (`<name>-<PlayerID>`).
+fn name_part(nick: &str) -> &str {
+    nick.rsplit_once('-').map_or(nick, |(name, _)| name)
+}
+
+/// Unicode format characters (category Cf) that change how text around them shows: bidi
+/// overrides, zero-width joiners and the like. `char::is_control` only covers Cc.
+fn is_format(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+}
+
 /// Whether a client's `NICK` can be used as it is: one IRC word (the client's is
-/// `<name>-<PlayerID>`), without characters that end or restructure a line's prefix.
+/// `<name>-<PlayerID>`), without characters that end or restructure a line's prefix or change
+/// how it shows, and not a name the server's own lines use.
 fn valid_nick(nick: &str) -> bool {
-    (1..=64).contains(&nick.len()) && !nick.chars().any(|c| c.is_whitespace() || c.is_control() || "!@:#,*?".contains(c))
+    (1..=64).contains(&nick.len())
+        && !nick.chars().any(|c| c.is_whitespace() || c.is_control() || is_format(c) || "!@:#,*?".contains(c))
+        && !RESERVED_NICKS.iter().any(|r| r.eq_ignore_ascii_case(nick) || r.eq_ignore_ascii_case(name_part(nick)))
+}
+
+/// Whether character `c` is this connection's: the one it chats as, or one of the logged-in
+/// account's (the game can pick the character after chat connected, `retarget`).
+fn ours(c: u32, character: u32, login: Option<u32>) -> bool {
+    c == character || login.is_some_and(|account| account == c || crate::sessions::characters_of(account).contains(&c))
+}
+
+/// Whether `nick`'s name part is the name of someone else's character online (taking it would
+/// catch that player's tells and make lines read as theirs).
+fn names_another(character: u32, login: Option<u32>, nick: &str) -> bool {
+    crate::sessions::character_named(name_part(nick)).is_some_and(|c| !ours(c, character, login))
 }
 
 /// Whether another character's chat connection has `nick` (tells go by nick). The same
@@ -702,6 +803,29 @@ mod tests {
         // what is left after joining is still checked
         assert!(!valid_nick(&one_word("x y\u{7}z")));
         assert!(!valid_nick(&one_word("Server!u@1.0.0 x")));
+    }
+
+    #[test]
+    fn messages_are_rate_limited() {
+        let mut b = Budget::new();
+        let sent = (0..100).filter(|_| b.take()).count();
+        assert_eq!(sent, MESSAGE_BURST as usize, "a burst, then nothing until it refills");
+        b.at -= std::time::Duration::from_secs(1);
+        assert_eq!((0..100).filter(|_| b.take()).count(), MESSAGES_PER_SECOND as usize);
+    }
+
+    #[test]
+    fn nicks_cant_pose_as_the_server_or_hide_text() {
+        for ok in ["Ann-123", "Server_fan-123", "Bobby-1"] {
+            assert!(valid_nick(ok), "{ok}");
+        }
+        for bad in ["Server", "server-5", "SERVER-9300001", "Bot", "bot-2", "lmo-1", "Ann\u{202e}-123", "Ann\u{200b}-1", "\u{feff}Ann-1"] {
+            assert!(!valid_nick(bad), "{bad:?}");
+        }
+        assert_eq!(name_part("Ann-Marie-123"), "Ann-Marie");
+        assert_eq!(name_part("plain"), "plain");
+        // nobody online by that name: nobody else's
+        assert!(!names_another(9_400_001, None, "Nobody_here-1"));
     }
 
     #[test]

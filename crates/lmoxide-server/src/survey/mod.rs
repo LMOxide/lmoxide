@@ -52,6 +52,8 @@ mod records;
 pub(crate) use records::wave_spawns;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Not `--editor-mode-only`: the player routes also find characters in the play modes.
+static IN_PLAY_MODES: AtomicBool = AtomicBool::new(true);
 
 /// Whether this is a survey server.
 pub fn enabled() -> bool {
@@ -143,9 +145,10 @@ static HIDDEN: LazyLock<Mutex<HashMap<Id32, HashSet<Id32>>>> = LazyLock::new(|| 
 
 /// Makes this a survey server. `dir`: the survey set of the editor before content records,
 /// taken into the working copy once at start ([`migrate`]).
-pub fn init(dir: PathBuf) {
-    info!(set = %dir.display(), "survey mode");
+pub fn init(dir: PathBuf, in_play_modes: bool) {
+    info!(set = %dir.display(), in_play_modes, "survey mode");
     ENABLED.store(true, Ordering::Relaxed);
+    IN_PLAY_MODES.store(in_play_modes, Ordering::Relaxed);
     *STATE.lock().unwrap() = Some(State {
         dir,
         bases: BTreeMap::new(),
@@ -1294,7 +1297,15 @@ fn with<T>(f: impl FnOnce(&mut State) -> Result<T, Error>) -> Result<T, Error> {
 
 /// The character of `account` online here.
 fn player_of(account: u32) -> Result<(Id32, u32), Error> {
-    let character = crate::sessions::characters_of(account).into_iter().next().ok_or_else(|| Error::NotFound(format!("account {account} has no character online")))?;
+    // the world editor's mode first, then (without `--editor-mode-only`) a play mode's. Who may
+    // name which account is lmoxide-api's check: contributors only their own.
+    let players = crate::sessions::players();
+    let character = players
+        .iter()
+        .filter(|p| p.account_id == account && reachable(p))
+        .min_by_key(|p| !in_editor_mode(p))
+        .map(|p| p.character_id)
+        .ok_or_else(|| Error::NotFound(format!("account {account} has no character online in a mode the world editor reaches")))?;
     let id = Id32::new(crate::territory::CHARACTER_TYPE, character);
     let (pf, _) = world::whereabouts(id).ok_or_else(|| Error::NotFound(format!("account {account} isn't in a playfield yet")))?;
     Ok((id, pf.model()))
@@ -1464,11 +1475,23 @@ async fn play_preview(headers: HeaderMap, Json(req): Json<PreviewRequest>) -> R<
     Ok(Json(serde_json::json!({ "sent": sent, "character_id": player.character_id })))
 }
 
+/// Whether a player is in the world editor's mode.
+fn in_editor_mode(p: &lmoxide_control::OnlinePlayer) -> bool {
+    p.mode.as_deref() == Some(crate::instance::Mode::WorldEditor.id())
+}
+
+/// Whether the survey routes act on (and list) a player: one in the world editor's mode, or
+/// without `--editor-mode-only` (the default) in any mode.
+fn reachable(p: &lmoxide_control::OnlinePlayer) -> bool {
+    IN_PLAY_MODES.load(Ordering::Relaxed) || in_editor_mode(p)
+}
+
 async fn surveyors() -> R<Vec<SurveyorInfo>> {
     with(|_| Ok(()))?;
     Ok(Json(
         crate::sessions::players()
             .into_iter()
+            .filter(reachable)
             .map(|p| SurveyorInfo { account_id: p.account_id, username: p.username, character_name: p.character_name, playfield: p.playfield })
             .collect(),
     ))
@@ -2994,6 +3017,11 @@ fn remove_wall(st: &mut State, work: &mut Work, id: &str, author: &str) -> Resul
 }
 
 /// Checks every player's moves against the trigger walls of their playfield.
+/// Whether the working copy's trigger walls fire in copy `pf`.
+fn walls_run_in(pf: crate::instance::Pf) -> bool {
+    crate::instance::rules(pf).editor || crate::preview::of(pf).is_some()
+}
+
 async fn watch_walls() {
     let mut tick = tokio::time::interval(WALL_TICK);
     loop {
@@ -3003,8 +3031,10 @@ async fn watch_walls() {
             .into_iter()
             .filter_map(|p| {
                 let id = Id32::new(crate::territory::CHARACTER_TYPE, p.character_id);
-                let pf = world::whereabouts(id)?.0.model();
-                Some((id, pf, world::live_position(id)?))
+                let pf = world::whereabouts(id)?.0;
+                // the working copy's walls are unreviewed: only the world editor's copies and
+                // its previews run them, never the play modes (as bouncers: jumppad::pads_of)
+                walls_run_in(pf).then(|| Some((id, pf.model(), world::live_position(id)?)))?
             })
             .collect();
         let mut guard = STATE.lock().unwrap();
@@ -3546,6 +3576,15 @@ async fn delete_smash_rule(Path(key): Path<String>, headers: HeaderMap) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walls_fire_only_in_the_editors_copies() {
+        use crate::instance::Mode;
+        assert!(walls_run_in(Mode::WorldEditor.main(1200)));
+        for mode in Mode::ALL.into_iter().filter(|m| !m.rules().editor) {
+            assert!(!walls_run_in(mode.main(1200)), "{}", mode.id());
+        }
+    }
 
     /// Status and body of one request to the survey routes.
     async fn ask(method: &str, uri: &str, body: &str) -> (u16, String) {

@@ -85,7 +85,9 @@ token it doesn't start.
   a password) are 8 characters from a 31-letter alphabet, last 10 minutes, work once, and only
   their SHA-256 is stored; wrong ones count as failed logins. A code sign-in may set a new
   password without the old one, so whoever controls the linked Discord account controls the
-  game account.
+  game account. The `discord` scope can't give, or act as, a GM level above
+  `--discord-max-gm-level` (default: one below the admin level), so the bot's key can't make or
+  become an admin.
 - **Throttling**: a token bucket per address (10 requests/s, bursts of 60), and the same login
   lockout as the game. Registration (`--registration`, `closed` by default) is limited per address.
 - **Hardening**: 64 KiB request bodies, 30 s timeouts, `Cache-Control: no-store`, CORS only for

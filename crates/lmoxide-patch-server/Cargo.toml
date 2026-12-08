@@ -17,6 +17,7 @@ globset = "0.4"
 hex = "0.4"
 lmoxide-net.workspace = true
 lmoxide-patch = { path = "../lmoxide-patch", default-features = false }
+lzma-rs = "0.3"
 md-5.workspace = true
 mime = "0.3"
 reqwest.workspace = true

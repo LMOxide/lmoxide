@@ -71,6 +71,14 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// A wait of `s` seconds for anything computed from positions, speeds or client data:
+/// `Duration::from_secs_f32` panics on NaN, infinity or a negative value, and one bad float
+/// (a client's NaN position) must not take down the task that computes it. Non-positive and
+/// NaN give zero; the rest is capped at a day.
+pub(crate) fn secs(s: f32) -> std::time::Duration {
+    if s > 0.0 { std::time::Duration::from_secs_f32(s.min(86_400.0)) } else { std::time::Duration::ZERO }
+}
+
 /// LMOxide game server for LEGO Minifigures Online: universe agent, territory manager, game
 /// and chat servers, and the internal control interface for lmoxide-api.
 ///
@@ -192,6 +200,12 @@ pub struct Config {
     /// before content records: taken into the content working copy once (its migrated.json).
     #[arg(long, env = "LMOXIDE_SURVEY_SET")]
     pub survey_set: Option<PathBuf>,
+    /// World editor: its player routes (`/v1/survey/players/{account}/...`: teleport, wear,
+    /// place, state) act only on characters in the world editor's mode. Without it (the
+    /// default) they also find a character in a play mode (progression, maxed). Contributors act
+    /// on their own account only either way (lmoxide-api).
+    #[arg(long, env = "LMOXIDE_EDITOR_MODE_ONLY")]
+    pub editor_mode_only: bool,
     /// Unused: the world editor's old publish queue. Contributors commit to branches of the
     /// working copy since (docs/WORLD-CONTENT.md); still accepted so old configs start.
     #[arg(long, env = "LMOXIDE_CONTENT_QUEUE", hide = true)]
@@ -238,7 +252,8 @@ pub struct Config {
     #[arg(long, env = "LMOXIDE_LOGIN_PUBLIC_KEY_FILE")]
     pub login_public_key_file: Option<PathBuf>,
     /// The world editor's content working copy: a git clone of the content repository the
-    /// editor saves to (docs/WORLD-EDITOR-CONTENT.md; default: `--content-dir`).
+    /// editor saves to (docs/WORLD-EDITOR-CONTENT.md; default: <data-dir>/content-work, made
+    /// from `--content-dir` on the first start). It can't be `--content-dir` itself.
     #[arg(long, env = "LMOXIDE_EDITOR_CONTENT_DIR")]
     pub editor_content_dir: Option<PathBuf>,
     /// Where admins push merged contributor branches (the web UI's Push): a git remote (URL or
@@ -314,7 +329,7 @@ pub fn run_cli() -> anyhow::Result<()> {
 /// [`run_cli`] with these arguments (the first is the program name).
 pub fn run_cli_from(args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,lmoxide_server=debug".into()))
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse_from(args);
@@ -357,14 +372,21 @@ pub async fn serve(cfg: Config, storage: Storage) -> anyhow::Result<()> {
     }
     if cfg.runs(instance::Mode::WorldEditor) {
         let dir = cfg.survey_set.clone().unwrap_or_else(|| storage.data_dir.join("survey"));
-        survey::init(dir);
+        survey::init(dir, !cfg.editor_mode_only);
         let play = gamedata::dir(cfg.content_dir.clone());
         let push = cfg.content_push.clone().map(|url| lmoxide_content::contrib::PushTarget::Remote {
             url,
             branch: cfg.content_push_branch.clone(),
             key: cfg.content_push_key.clone(),
         });
-        editor::init(&cfg.editor_content_dir.clone().unwrap_or_else(|| play.clone()), &play, push);
+        match editor::work_dir(cfg.editor_content_dir.as_deref(), &storage.data_dir, &play) {
+            Ok(dir) => {
+                info!(dir = %dir.display(), configured = cfg.editor_content_dir.is_some(), "world editor working copy");
+                editor::init(&dir, &play, push);
+            }
+            // the world editor runs without content editing
+            Err(why) => tracing::error!("{why}; the world editor can't edit content"),
+        }
     }
     if cfg.runs(instance::Mode::Progression) || cfg.runs(instance::Mode::Maxed) {
         content::init();

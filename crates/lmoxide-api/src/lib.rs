@@ -134,6 +134,12 @@ pub struct Config {
     /// GM level from which an account's login session has the admin scope.
     #[arg(long, env = "LMOXIDE_API_ADMIN_GM_LEVEL", default_value_t = 4)]
     pub admin_gm_level: u32,
+    /// Highest GM level the discord scope may give or act as: setting levels, registering,
+    /// making account keys and sign-in codes. Default: one below `--admin-gm-level`, so the
+    /// Discord bot's key can't make or act as an admin (admins get their level and keys from
+    /// the CLI or an admin key). Set it to the admin level to let the bot manage admins too.
+    #[arg(long, env = "LMOXIDE_API_DISCORD_MAX_GM_LEVEL")]
+    pub discord_max_gm_level: Option<u32>,
     /// Days an account waits between changes of its own username (`POST /v1/me/username`);
     /// admins don't wait.
     #[arg(long, env = "LMOXIDE_API_USERNAME_COOLDOWN_DAYS", default_value_t = 7)]
@@ -158,6 +164,11 @@ pub struct Config {
 }
 
 impl Config {
+    /// `--discord-max-gm-level`, or one below `--admin-gm-level`.
+    pub fn discord_max_gm_level(&self) -> u32 {
+        self.discord_max_gm_level.unwrap_or(self.admin_gm_level.saturating_sub(1))
+    }
+
     /// `--registration`, or `open` with `--open-registration`.
     pub fn registration(&self) -> routes::Registration {
         if self.open_registration { routes::Registration::Open } else { self.registration }

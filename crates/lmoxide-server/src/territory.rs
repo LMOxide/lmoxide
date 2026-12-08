@@ -51,7 +51,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 let claimed = r.u32()?;
                 let their_cookie = r.u32()?;
                 let extra = r.u32()?;
-                let ip_key = format!("ip:{}", conn.peer.ip());
+                let ip_key = crate::security::ip_key(conn.peer.ip());
                 let session = crate::state::or_log(crate::state::db().game_session_mode(their_cookie), "session", None);
                 let valid = crate::security::allowed(&ip_key) && session.as_ref().is_some_and(|(a, _)| *a == claimed);
                 let crash = method == agent::LOGIN_FROM_CRASH;
@@ -104,13 +104,20 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                 // A new character (the account's first has the account's id). It starts in the
                 // creation playfield, where the client sends the name and minifigure picked on the
                 // creation screen (tutorial.rs). One left unfinished there is used again.
-                let pending = owned(account, mode).into_iter().find(|c| c.playfield == crate::tutorial::CREATION_PLAYFIELD).map(|c| c.id);
-                let character = match pending {
-                    Some(id) => id,
-                    None => {
+                // The client offers creation only with a free slot (CHARACTER_SLOTS): with none
+                // it gets the character list again.
+                let character = match creation_slot(&owned(account, mode)) {
+                    Slot::Pending(id) => id,
+                    Slot::New => {
                         let id = new_id(account);
                         create_character(account, id, mode);
                         id
+                    }
+                    Slot::Full => {
+                        warn!(account, mode = mode.id(), slots = CHARACTER_SLOTS, "CreateCharacterWithData: no free character slot");
+                        conn.send_as(Some(account), Endpoint::PlayerInterface, interface::UPDATE_CLIENT_PLAYER_DATA, client_player_data(account, mode))
+                            .await?;
+                        continue;
                     }
                 };
                 connect_character(&mut conn, &cfg, account, character, cookie).await?;
@@ -160,6 +167,30 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
 /// The account's characters in game mode `mode`.
 fn owned(account: u32, mode: crate::instance::Mode) -> Vec<lmoxide_db::CharacterSummary> {
     crate::state::or_log(crate::state::db().characters_in(account, mode.id()), "characters", vec![])
+}
+
+/// Characters an account has in each game mode (the client's character slots, FidData).
+const CHARACTER_SLOTS: u32 = 4;
+
+/// Where a character creation goes.
+#[derive(Debug, PartialEq)]
+enum Slot {
+    /// The account's character left unfinished in the creation playfield, used again.
+    Pending(u32),
+    New,
+    /// Every slot is taken.
+    Full,
+}
+
+/// Where a character creation goes, given the account's characters in the mode.
+fn creation_slot(owned: &[lmoxide_db::CharacterSummary]) -> Slot {
+    if let Some(c) = owned.iter().find(|c| c.playfield == crate::tutorial::CREATION_PLAYFIELD) {
+        Slot::Pending(c.id)
+    } else if owned.len() >= CHARACTER_SLOTS as usize {
+        Slot::Full
+    } else {
+        Slot::New
+    }
 }
 
 /// The id of a new character of `account`: the account's own for its first (in any mode).
@@ -277,7 +308,7 @@ fn client_player_data(account: u32, mode: crate::instance::Mode) -> bytes::Bytes
         subscription_flags: 0,
         veteran_months: 0,
         offline_levels: 0,
-        character_slots: 4,
+        character_slots: CHARACTER_SLOTS,
         facebook_auth_url: None,
         unique_login_days: None,
         login_method: None,
@@ -367,6 +398,27 @@ fn login_connect_ready(cfg: &Config, character: Id32, cookie: u32) -> bytes::Byt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A creation past the slots is refused; an unfinished one is still used again.
+    #[test]
+    fn character_slots_are_enforced() {
+        let c = |id: u32, playfield: u32| lmoxide_db::CharacterSummary {
+            id,
+            account_id: 1,
+            name: String::new(),
+            mode: "progression".into(),
+            playfield,
+            stars: 0,
+            saved_at: 0,
+        };
+        assert_eq!(creation_slot(&[]), Slot::New);
+        let mut list: Vec<_> = (1..CHARACTER_SLOTS).map(|i| c(i, 1200)).collect();
+        assert_eq!(creation_slot(&list), Slot::New);
+        list.push(c(9, 1200));
+        assert_eq!(creation_slot(&list), Slot::Full);
+        list.push(c(10, crate::tutorial::CREATION_PLAYFIELD));
+        assert_eq!(creation_slot(&list), Slot::Pending(10));
+    }
 
     #[test]
     fn creation_data_up_to_the_cap() {

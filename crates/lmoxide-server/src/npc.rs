@@ -1039,7 +1039,7 @@ pub fn start() {
         crate::content::start();
     }
     info!(playfields = RESIDENTS.get().map_or(0, |r| r.len()), "NPCs read");
-    tokio::spawn(ai());
+    tokio::spawn(supervised_ai());
     tokio::spawn(regenerate());
 }
 
@@ -1484,6 +1484,12 @@ pub fn is_summon(spell: u32) -> bool {
     SUMMONS.contains_key(&spell)
 }
 
+/// Whether minifigure `template` casts summon `spell` (one of its spells, upgrade abilities or
+/// their shortcut overrides: what the client learns for it).
+pub fn summons_with(template: u32, spell: u32) -> bool {
+    is_summon(spell) && crate::collection::spells_to_learn(template).contains(&spell)
+}
+
 /// `owner` casts summon `spell` at `pos`: a pet that follows them and fights for a while.
 pub fn summon(owner: Id32, playfield: Pf, spell: u32, pos: [f32; 3]) {
     let Some(def) = SUMMONS.get(&spell).and_then(|v| serde_json::from_value::<SummonDef>(v.clone()).ok()) else {
@@ -1543,9 +1549,38 @@ pub fn summon(owner: Id32, playfield: Pf, spell: u32, pos: [f32; 3]) {
     appear(id);
 }
 
+/// How far from a player an NPC can be and still be hit or aimed at by them: beyond any
+/// ability's range, with slack for lag and leading shots.
+pub const PLAYER_REACH: f32 = 120.0;
+
+/// Whether NPC `npc` is where player `player` can reach it: the same copy, within
+/// [`PLAYER_REACH`]. Ids come from clients, and NPC ids are sequential across all copies.
+/// In the world editor's copies anything is reached, so objects far away can still be
+/// selected; GMs (`--devcmd-gm-level`) reach any distance in their own copy.
+pub fn in_reach(player: Id32, npc: Id32) -> bool {
+    let Some((pf, at)) = world::whereabouts(player) else { return false };
+    if crate::instance::rules(pf).editor {
+        return true;
+    }
+    let any_distance = is_gm(player);
+    let now = std::time::Instant::now();
+    NPCS.lock().unwrap().get(&npc).is_some_and(|n| n.playfield == pf && (any_distance || distance(n.now_at(now), at) <= PLAYER_REACH))
+}
+
+/// Whether player `player` is a GM: the level that has the dev commands (`--devcmd-gm-level`),
+/// who may hit and loot at any distance.
+pub fn is_gm(player: Id32) -> bool {
+    crate::sessions::gm_level(player.instance) >= crate::state::levels().devcmd
+}
+
 /// `attacker` hits NPC `target` with `spell` for `damage`. Returns whether it died, or `None`
 /// if `target` isn't a live NPC. A defeated NPC drops loot for the attacker.
 pub fn hit(attacker: Id32, target: Id32, spell: u32, damage: u32) -> Option<bool> {
+    // a player only hits what's in their copy and near them (an id from another copy would
+    // take another team's boss, its loot and progress, from anywhere)
+    if attacker.kind == crate::territory::CHARACTER_TYPE && !is_npc(attacker) && !in_reach(attacker, target) {
+        return None;
+    }
     let in_editor = NPCS.lock().unwrap().get(&target).is_some_and(|n| crate::instance::rules(n.playfield).editor);
     if in_editor {
         // nothing is hurt: attacking something selects it
@@ -2018,7 +2053,7 @@ fn patrol(id: Id32, here: [f32; 3]) {
                 // legs it finished: on to the next point, from when it got there
                 let mut walk = npc.walk.unwrap_or(Walk { from: here, to: here, since: now, speed });
                 while walk.at(now).1 {
-                    let arrived = walk.since + Duration::from_secs_f32(distance(walk.from, walk.to) / speed);
+                    let arrived = walk.since + crate::secs(distance(walk.from, walk.to) / speed);
                     let after = (next + 1) % route.len();
                     walk = Walk { from: route[next], to: route[after], since: arrived.min(now), speed };
                     next = after;
@@ -2419,11 +2454,11 @@ pub fn charge(id: Id32, dir: [f32; 2], distance: f32, speed: f32) -> Option<Dura
         let here = npc.walk.take().map_or_else(|| *npc.pos.lock().unwrap(), |w| w.at(now).0);
         let to = [here[0] + dir[0] * distance, here[1], here[2] + dir[1] * distance];
         *npc.pos.lock().unwrap() = to;
-        let until = now + Duration::from_secs_f32(distance / speed.max(1.0));
+        let until = now + crate::secs(distance / speed.max(1.0));
         npc.busy_until = Some(npc.busy_until.map_or(until, |b| b.max(until)));
         (here, to)
     };
-    let took = Duration::from_secs_f32(distance / speed.max(1.0));
+    let took = crate::secs(distance / speed.max(1.0));
     world::send_playfield(id, false, world::Out::Records(vec![crate::dash::path_record(id, here, to, distance)]));
     tokio::spawn(async move {
         tokio::time::sleep(took + Duration::from_millis(100)).await;
@@ -2436,6 +2471,10 @@ pub fn charge(id: Id32, dir: [f32; 2], distance: f32, speed: f32) -> Option<Dura
 /// that far towards `from`, stopping short of it) at `speed` m/s; it stands still meanwhile.
 /// Enemies that never leave their spot (`stationary`: cannons, pods, eggs, the Kraken) don't move.
 pub fn knock(id: Id32, from: [f32; 3], distance: f32, towards: bool, speed: f32) -> bool {
+    // a caster's position comes from its client: a NaN one would become the enemy's
+    if !from.iter().chain([&distance, &speed]).all(|v| v.is_finite()) {
+        return false;
+    }
     let now = std::time::Instant::now();
     let (here, to, abort) = {
         let mut npcs = NPCS.lock().unwrap();
@@ -2446,7 +2485,7 @@ pub fn knock(id: Id32, from: [f32; 3], distance: f32, towards: bool, speed: f32)
         let step = if towards { -distance.min((d - MELEE_RANGE).max(0.0)) } else { distance };
         let to = [here[0] + dx / d * step, here[1], here[2] + dz / d * step];
         *npc.pos.lock().unwrap() = to;
-        let until = now + Duration::from_secs_f32(step.abs() / speed.max(1.0));
+        let until = now + crate::secs(step.abs() / speed.max(1.0));
         npc.busy_until = Some(npc.busy_until.map_or(until, |b| b.max(until)));
         // a knockback interrupts the action under way
         let abort = interrupt(id, npc);
@@ -2670,7 +2709,7 @@ fn strike(id: Id32, target: Id32, spell: u32, playfield: Pf) {
         }
         if let Some((item, speed)) = shot {
             crate::projectile::launch_visual(id, playfield, item, speed, from, to);
-            tokio::time::sleep(Duration::from_secs_f32(distance(from, to) / speed.max(0.1))).await;
+            tokio::time::sleep(crate::secs(distance(from, to) / speed.max(0.1))).await;
         }
         hit(id, target, spell, fight_damage(target));
     });
@@ -2861,6 +2900,20 @@ fn set_engaged(id: Id32, now: std::time::Instant) {
 }
 
 /// Chase the nearest player in range and fight it; walk home when there is none or it ran too far.
+/// Runs [`ai`], starting it again if it ever panics: it drives every enemy, pet and boss in
+/// every playfield, so one bad value must not freeze them all until a restart.
+async fn supervised_ai() {
+    loop {
+        match tokio::spawn(ai()).await {
+            Ok(()) => return,
+            Err(e) => {
+                tracing::error!("NPC AI stopped ({e}), starting it again");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
 async fn ai() {
     let mut tick = tokio::time::interval(TICK);
     // playfields that emptied and when, until they are unloaded
@@ -3099,6 +3152,31 @@ pub fn remove_test_enemy(id: Id32) {
 mod tests {
     use super::*;
 
+    /// Every summon is cast by some minifigure, so refusing summons the active minifigure
+    /// doesn't cast refuses no legitimate one; another minifigure's summon is refused.
+    #[test]
+    fn summons_belong_to_minifigures() {
+        let minifigs = crate::collection::all_minifigures();
+        let mut owner = None;
+        for &spell in SUMMONS.keys() {
+            let by: Vec<u32> = minifigs.iter().copied().filter(|&t| summons_with(t, spell)).collect();
+            assert!(!by.is_empty(), "summon {spell} isn't cast by any minifigure");
+            owner.get_or_insert((spell, by));
+        }
+        let (spell, by) = owner.expect("some summon");
+        let other = minifigs.iter().copied().find(|t| !by.contains(t)).expect("a minifigure without it");
+        assert!(!summons_with(other, spell));
+        assert!(!summons_with(by[0], 1), "not a summon");
+    }
+
+    #[test]
+    fn players_dont_reach_npcs_they_arent_near() {
+        // a player nowhere (no playfield) reaches nothing, and an unknown NPC isn't reached
+        let player = Id32::new(crate::territory::CHARACTER_TYPE, 9_800_001);
+        assert!(!in_reach(player, Id32::new(0xC350, 9_800_002)));
+        assert_eq!(hit(player, Id32::new(0xC350, 9_800_002), 1, 10), None);
+    }
+
     #[test]
     fn actors_on_their_markers() {
         assert!(fits_actor("Dinosaur Wrangler", "Cine_DinoTrackerSpawn1", "DinoTracker"));
@@ -3182,7 +3260,7 @@ mod tests {
         assert_eq!(NPCS.lock().unwrap()[&id].patrol.map(|p| p.0), Some(0));
         // pretend it set out long enough ago to have walked past point 1
         let speed = PATROL_SPEED * 2.1;
-        let back = Duration::from_secs_f32((0.2 + 3.0 + 1.0) / speed);
+        let back = crate::secs((0.2 + 3.0 + 1.0) / speed);
         if let Some(npc) = NPCS.lock().unwrap().get_mut(&id) {
             let w = npc.walk.as_mut().unwrap();
             w.since -= back;

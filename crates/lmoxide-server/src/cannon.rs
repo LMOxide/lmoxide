@@ -57,7 +57,7 @@ pub fn fire(player: Id32, player_name: String) {
         // (launch_visual starts 1 m above `from`)
         crate::projectile::launch_visual(cannon, pf, SHOT_ITEM, SHOT_SPEED, [MUZZLE[0], MUZZLE[1] - 1.0, MUZZLE[2]], AIM);
         let flight = ((AIM[0] - MUZZLE[0]).powi(2) + (AIM[2] - MUZZLE[2]).powi(2)).sqrt() / SHOT_SPEED;
-        tokio::time::sleep(Duration::from_secs_f32(flight)).await;
+        tokio::time::sleep(crate::secs(flight)).await;
         // someone else's shot may have broken it already
         if let Some(wall) = crate::npc::find(WALL, pf) {
             world::send_playfield(wall, false, world::Out::Records(vec![effects::effect_package(wall, IMPACT_EFFECT)]));

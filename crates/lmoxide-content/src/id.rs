@@ -157,7 +157,7 @@ impl FromStr for RecordId {
         if kind.per_world() {
             let (pf, slug) = rest.split_once('/').ok_or_else(bad)?;
             let pf: u32 = pf.parse().map_err(|_| bad())?;
-            if slug.is_empty() {
+            if !plain_slug(slug) {
                 return Err(bad());
             }
             Ok(RecordId {
@@ -166,6 +166,9 @@ impl FromStr for RecordId {
                 slug: slug.to_string(),
             })
         } else {
+            if !plain_slug(rest) {
+                return Err(bad());
+            }
             Ok(RecordId {
                 kind,
                 world: None,
@@ -182,6 +185,12 @@ impl fmt::Display for RecordId {
             None => write!(f, "{}/{}", self.kind, self.slug),
         }
     }
+}
+
+/// Whether a slug is one file name's worth of letters, digits, `-` and `_` (it names the
+/// record's file: no `/`, `\` or `.`, so an id can't lead outside its folder).
+pub fn plain_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 impl Serialize for RecordId {
@@ -232,6 +241,13 @@ mod tests {
             "npc/",
             "Pirate World",
             "npc/a b",
+            "npc/../../x",
+            "npc/a/b",
+            "npc/..",
+            "npc/a.b",
+            "npc/a\\b",
+            "script/1200/../../../x",
+            "script/1200/a/b",
         ] {
             assert!(bad.parse::<RecordId>().is_err(), "{bad}");
         }

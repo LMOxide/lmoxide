@@ -22,6 +22,13 @@ pub const COLLECTION_INVENTORY: u32 = 110_001;
 /// The backpack: the default inventory for items (ItemHolder+0x50, InventoryGame_c 104).
 pub const BACKPACK_INVENTORY: u32 = 104;
 const COLLECTION_SIZE: u32 = 256;
+/// The team inventory's slots (the active minifigure and the two others).
+pub const TEAM_SLOTS: [u32; 3] = [6, 8, 20];
+
+/// Whether a collection position (from a client) is one the collection can have.
+pub fn in_collection(pos: u32) -> bool {
+    pos < COLLECTION_SIZE
+}
 
 pub const STAT_MINIFIGURE_LEVEL: u32 = 3_000_058;
 /// MinifigureXP: the stars put into the minifigure (cumulative MinifigureXPTables thresholds).
@@ -112,7 +119,11 @@ impl Collection {
     }
 
     pub fn put(&mut self, pos: u32, template: u32) {
-        let pos = pos as usize;
+        // never grow past the collection's size (positions come from clients)
+        let Some(pos) = in_collection(pos).then_some(pos as usize) else {
+            tracing::warn!(pos, template, "collection position out of range, not stored");
+            return;
+        };
         if self.slots.len() <= pos {
             self.slots.resize(pos + 1, None);
         }

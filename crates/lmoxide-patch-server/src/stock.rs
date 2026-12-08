@@ -91,32 +91,63 @@ impl Upstream {
         })
     }
 
-    /// `rel` is relative to `HttpPatchAddr`, e.g. `rdb/res/1c/7/c6c1...`.
-    async fn get(&self, rel: &str) -> Option<Vec<u8>> {
+    /// `rel` is relative to `HttpPatchAddr`, e.g. `rdb/res/1c/7/c6c1...`. With `md5`, the
+    /// file is content-addressed: only a body with that md5 (decoded, or as sent) is taken,
+    /// and only such a body is cached (atomically). Without it, the body is passed on but not
+    /// kept: upstream is plain HTTP, and a cached file is served to every client from then on.
+    async fn get(&self, rel: &str, md5: Option<&str>) -> Option<Vec<u8>> {
         if !upstream_path_ok(rel) {
             return None;
         }
         let cached = self.cache.join(rel);
-        if let Ok(data) = tokio::fs::read(&cached).await {
-            return Some(decode_ioz(data));
+        let matches = |raw: &[u8], data: &[u8]| md5.is_some_and(|h| hash_matches(raw, data, h));
+        if md5.is_some()
+            && let Ok(raw) = tokio::fs::read(&cached).await
+        {
+            let data = decode_ioz(raw.clone());
+            if matches(&raw, &data) {
+                return Some(data);
+            }
+            // (cached before bodies were checked, or damaged: not served, but kept beside it
+            // for a look; a good copy from upstream then takes its place)
+            let kept = cached.with_extension("unverified");
+            warn!(%rel, kept = %kept.display(), "cached upstream file doesn't match its hash, not served");
+            let _ = tokio::fs::rename(&cached, &kept).await;
         }
         if self.missed(rel) {
             return None;
         }
         let _permit = self.fetches.acquire().await.ok()?;
         // fetched by another request while this one waited
-        if let Ok(data) = tokio::fs::read(&cached).await {
-            return Some(decode_ioz(data));
+        if md5.is_some()
+            && let Ok(raw) = tokio::fs::read(&cached).await
+        {
+            let data = decode_ioz(raw.clone());
+            if matches(&raw, &data) {
+                return Some(data);
+            }
         }
         let Some(raw) = self.fetch(rel).await else {
             self.miss(rel);
             return None;
         };
-        let data = decode_ioz(raw);
+        let data = decode_ioz(raw.clone());
+        if md5.is_none() {
+            return Some(data);
+        }
+        if !matches(&raw, &data) {
+            warn!(%rel, "upstream file doesn't match its hash, refused");
+            self.miss(rel);
+            return None;
+        }
         if let Some(parent) = cached.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        let _ = tokio::fs::write(&cached, &data).await;
+        // through a temporary file: a crash leaves no truncated file to serve
+        let tmp = cached.with_extension("part");
+        if tokio::fs::write(&tmp, &data).await.is_ok() {
+            let _ = tokio::fs::rename(&tmp, &cached).await;
+        }
         Some(data)
     }
 
@@ -189,6 +220,25 @@ fn upstream_path_ok(rel: &str) -> bool {
     rel.len() <= 512
         && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
         && rel.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+}
+
+/// How a `/patch/` path is asked of upstream: content-addressed ones (`rdb/res/<a>/<b>/<rest>`,
+/// `rdb/full/<md5>`, `client/<a>/<b>`) in one spelling, lowercase and without the patch folder,
+/// with the md5 their body must have; anything else as it is, with none.
+fn upstream_key(path: &str) -> (String, Option<String>) {
+    let lower = path.to_ascii_lowercase();
+    let rel = lower.strip_prefix(&format!("{}/", PATCH_FOLDER.to_ascii_lowercase())).unwrap_or(&lower);
+    let parts: Vec<&str> = rel.split('/').collect();
+    let md5 = match parts[..] {
+        ["rdb", "res", a, b, rest] if [a, b, rest].iter().all(|p| is_hex(p)) => Some(format!("{a}{b}{rest}")),
+        ["rdb", "full", h] if is_hex(h) => Some(h.to_string()),
+        ["client", a, b] if is_hex(a) && is_hex(b) => Some(format!("{a}{b}")),
+        _ => None,
+    };
+    match md5 {
+        Some(h) if h.len() == 32 => (rel.to_string(), Some(h)),
+        _ => (path.to_string(), None),
+    }
 }
 
 /// A hash part of a content-addressed path: hex digits only.
@@ -347,13 +397,13 @@ pub fn local_config_xml(cfg: &Config, patch_version: &str, mode: Option<&lmoxide
 }
 
 pub async fn local_config(State(app): State<Arc<App>>, Path(folder): Path<String>) -> Response {
-    info!(%folder, "LocalConfig.xml");
+    info!(?folder, "LocalConfig.xml");
     ([(header::CONTENT_TYPE, "text/xml")], app.stock().local_config.clone()).into_response()
 }
 
 /// A game mode's LocalConfig.xml (the client's patcher, once that mode's file is installed).
 pub async fn mode_local_config(State(app): State<Arc<App>>, Path((mode, folder)): Path<(String, String)>) -> Response {
-    info!(%mode, %folder, "LocalConfig.xml");
+    info!(?mode, ?folder, "LocalConfig.xml");
     match app.stock().mode_configs.get(&mode) {
         Some(xml) => ([(header::CONTENT_TYPE, "text/xml")], xml.clone()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -439,7 +489,7 @@ pub async fn rdb_resource(
         return send_file(p).await;
     }
     if let Some(u) = &app.upstream
-        && let Some(data) = u.get(&format!("rdb/res/{a}/{b}/{rest}")).await
+        && let Some(data) = u.get(&format!("rdb/res/{a}/{b}/{rest}"), Some(&hash)).await
     {
         return octets(data);
     }
@@ -460,7 +510,7 @@ pub async fn full_file(State(app): State<Arc<App>>, Path(hash): Path<String>) ->
         }
         None => {
             if let Some(u) = &app.upstream
-                && let Some(data) = u.get(&format!("rdb/full/{hash}")).await
+                && let Some(data) = u.get(&format!("rdb/full/{hash}"), Some(&hash)).await
             {
                 return octets(data);
             }
@@ -472,7 +522,7 @@ pub async fn full_file(State(app): State<Arc<App>>, Path(hash): Path<String>) ->
 
 pub async fn patch_file(State(app): State<Arc<App>>, Path(path): Path<String>) -> Response {
     let Some(dir) = &app.cfg.client_dir else {
-        warn!(%path, "patch request but no --client-dir");
+        warn!(?path, "patch request but no --client-dir");
         return StatusCode::NOT_FOUND.into_response();
     };
     // Requests may be prefixed with the patch folder; resolve case-insensitively.
@@ -491,17 +541,20 @@ pub async fn patch_file(State(app): State<Arc<App>>, Path(path): Path<String>) -
     }
     if let Some(p) = resolve_ci(dir, rel) {
         if !servable(dir, &p, &app.exclude) {
-            warn!(%path, "patch file excluded from the manifests, not served");
+            warn!(?path, "patch file excluded from the manifests, not served");
             return StatusCode::NOT_FOUND.into_response();
         }
         return send_file(p).await;
     }
-    if let Some(u) = &app.upstream
-        && let Some(data) = u.get(&path).await
-    {
-        return octets(data);
+    if let Some(u) = &app.upstream {
+        // content-addressed paths are asked for in one spelling (lowercase, no patch folder)
+        // and checked against their hash; anything else is passed on, never cached
+        let (rel, md5) = upstream_key(&path);
+        if let Some(data) = u.get(&rel, md5.as_deref()).await {
+            return octets(data);
+        }
     }
-    warn!(%path, "patch file not found");
+    warn!(?path, "patch file not found");
     StatusCode::NOT_FOUND.into_response()
 }
 
@@ -604,6 +657,23 @@ fn is_funcom_banner(file: &str) -> bool {
         || (FUNCOM_BANNERS_ENGLISH.contains(&name) && lang == "en")
 }
 
+/// How long a banner request waits for another one's fetch.
+const BANNER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a banner the CDN didn't give isn't asked for again.
+const BANNER_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+static BANNER_MISSES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether the CDN didn't give `file` within [`BANNER_MISS_TTL`]. (Only allowlisted names get
+/// here, so the map stays small.)
+fn banner_missed(file: &str) -> bool {
+    BANNER_MISSES.lock().unwrap().get(file).is_some_and(|t| t.elapsed() < BANNER_MISS_TTL)
+}
+
+fn banner_miss(file: &str) {
+    BANNER_MISSES.lock().unwrap().insert(file.to_string(), std::time::Instant::now());
+}
+
 /// Funcom's banner `file` in `cache`, fetched from its CDN the first time.
 async fn funcom_banner(cache: &std::path::Path, file: &str) -> Option<PathBuf> {
     if !is_funcom_banner(file) {
@@ -613,15 +683,25 @@ async fn funcom_banner(cache: &std::path::Path, file: &str) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path);
     }
-    // one fetch at a time: the names are few, and each is fetched once
+    // a banner the CDN didn't give lately isn't asked again (each request would otherwise
+    // fetch, and wait for the others)
+    if banner_missed(file) {
+        return None;
+    }
+    // one fetch at a time, and a request doesn't wait long for it: banners are decoration
     static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = FETCHING.lock().await;
+    let Ok(_one) = tokio::time::timeout(BANNER_WAIT, FETCHING.lock()).await else { return None };
     if path.is_file() {
         return Some(path);
     }
+    if banner_missed(file) {
+        return None;
+    }
     let url = format!("{FUNCOM_BANNERS}{file}");
     let fetched = async {
-        let mut resp = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?.get(&url).send().await?;
+        // (no redirects: the CDN answers directly, and one could lead off HTTPS)
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
+        let mut resp = client.get(&url).send().await?;
         let ok = resp.status().is_success()
             && resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("image/"));
         if !ok {
@@ -641,10 +721,12 @@ async fn funcom_banner(cache: &std::path::Path, file: &str) -> Option<PathBuf> {
         Ok(Some(data)) => data,
         Ok(_) => {
             warn!(%url, "no such banner on Funcom's CDN");
+            banner_miss(file);
             return None;
         }
         Err(e) => {
             warn!(%url, "fetching banner: {e}");
+            banner_miss(file);
             return None;
         }
     };
@@ -857,6 +939,33 @@ fn filter_download_list(xml: &str, rdb: &HashMap<String, PathBuf>) -> String {
     out.join("\n") + "\n"
 }
 
+/// Whether a content-addressed body has md5 `h`: as sent (`raw`), IOz1-inflated (`data`), or
+/// IOz2-unpacked (LZMA: the `client/` files are, and their names are their unpacked md5).
+fn hash_matches(raw: &[u8], data: &[u8], h: &str) -> bool {
+    hex_md5(data).eq_ignore_ascii_case(h) || hex_md5(raw).eq_ignore_ascii_case(h) || unpack_ioz2(raw).is_some_and(|d| hex_md5(&d).eq_ignore_ascii_case(h))
+}
+
+/// An `IOz2` body unpacked: `IOz2`, u32 size (LE), the 5 LZMA property bytes and the LZMA
+/// stream. `None` if it isn't one, is too large, or doesn't unpack to its size.
+fn unpack_ioz2(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 13 || &raw[..4] != b"IOz2" {
+        return None;
+    }
+    let size = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    if size > MAX_IOZ_SIZE {
+        return None;
+    }
+    // the .lzma ("alone") header: the properties, then the size as a u64
+    let mut alone = Vec::with_capacity(raw.len() + 4);
+    alone.extend_from_slice(&raw[8..13]);
+    alone.extend_from_slice(&(size as u64).to_le_bytes());
+    alone.extend_from_slice(&raw[13..]);
+    let mut out = Vec::with_capacity(size);
+    let options = lzma_rs::decompress::Options { memlimit: Some(MAX_IOZ_SIZE + (64 << 20)), ..Default::default() };
+    lzma_rs::lzma_decompress_with_options(&mut std::io::Cursor::new(alone), &mut out, &options).ok()?;
+    (out.len() == size).then_some(out)
+}
+
 fn hex_md5(data: &[u8]) -> String {
     use md5::{Digest, Md5};
     hex::encode(Md5::digest(data))
@@ -910,6 +1019,19 @@ fn index_rdb(rdb: &std::path::Path) -> HashMap<String, PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn banner_misses_are_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "welcome_en.jpg";
+        assert!(is_funcom_banner(file));
+        banner_miss(file);
+        // not fetched again (no network here): answered at once from the miss
+        let start = std::time::Instant::now();
+        assert_eq!(funcom_banner(dir.path(), file).await, None);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        BANNER_MISSES.lock().unwrap().remove(file);
+    }
 
     /// Runs the chat filter for `text` with logging at `level` captured; gives the response body
     /// and the log.
@@ -969,10 +1091,16 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("rdb")).unwrap();
         std::fs::write(dir.path().join("rdb/ok"), b"cached").unwrap();
         std::fs::write(dir.path().join("rdb/ok#x"), b"cached").unwrap();
-        assert_eq!(u.get("rdb/ok").await.as_deref(), Some(&b"cached"[..]));
-        assert_eq!(u.get("rdb/ok#x").await, None);
+        let ok = hex_md5(b"cached");
+        std::fs::create_dir_all(dir.path().join("rdb/full")).unwrap();
+        std::fs::write(dir.path().join(format!("rdb/full/{ok}")), b"cached").unwrap();
+        assert_eq!(u.get(&format!("rdb/full/{ok}"), Some(&ok)).await.as_deref(), Some(&b"cached"[..]));
+        assert_eq!(u.get("rdb/ok#x", None).await, None);
+        // a cached file that isn't what its name says isn't served (and the miss is asked once)
+        assert_eq!(u.get("rdb/ok", Some(&hex_md5(b"other"))).await, None);
+        assert!(!dir.path().join("rdb/ok").exists() && dir.path().join("rdb/ok.unverified").exists(), "kept beside it");
         // a miss is remembered: not asked again
-        assert_eq!(u.get("rdb/missing").await, None);
+        assert_eq!(u.get("rdb/missing", None).await, None);
         assert!(u.missed("rdb/missing"));
         assert!(!dir.path().join("rdb/missing").exists());
     }
@@ -988,7 +1116,16 @@ mod tests {
             "/rdb/full/{hash}",
             axum::routing::get(move |Path(hash): Path<String>| {
                 h.fetch_add(1, Ordering::SeqCst);
-                async move { if hash == "abc" { (StatusCode::OK, b"from upstream".to_vec()) } else { (StatusCode::NOT_FOUND, Vec::new()) } }
+                async move {
+                    if hash == hex_md5(b"from upstream") {
+                        (StatusCode::OK, b"from upstream".to_vec())
+                    } else if hash == "0123456789abcdef0123456789abcdef" {
+                        // not what was asked for (an on-path attacker's, or damaged)
+                        (StatusCode::OK, b"something else".to_vec())
+                    } else {
+                        (StatusCode::NOT_FOUND, Vec::new())
+                    }
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -996,15 +1133,43 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let dir = tempfile::tempdir().unwrap();
         let u = Upstream::new(&format!("http://{addr}/"), dir.path().to_path_buf()).unwrap();
+        let good = hex_md5(b"from upstream");
         for _ in 0..2 {
-            assert_eq!(u.get("rdb/full/abc").await.as_deref(), Some(&b"from upstream"[..]));
+            assert_eq!(u.get(&format!("rdb/full/{good}"), Some(&good)).await.as_deref(), Some(&b"from upstream"[..]));
         }
-        assert_eq!(std::fs::read(dir.path().join("rdb/full/abc")).unwrap(), b"from upstream");
+        assert_eq!(std::fs::read(dir.path().join(format!("rdb/full/{good}"))).unwrap(), b"from upstream");
         assert_eq!(hits.load(Ordering::SeqCst), 1, "the second time from the cache");
+        let bad = "0123456789abcdef0123456789abcdef";
+        assert_eq!(u.get(&format!("rdb/full/{bad}"), Some(bad)).await, None, "a body that isn't its hash is refused");
+        assert!(!dir.path().join(format!("rdb/full/{bad}")).exists(), "and not cached");
         for _ in 0..2 {
-            assert_eq!(u.get("rdb/full/def").await, None);
+            assert_eq!(u.get("rdb/full/def", Some("def")).await, None);
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "a miss isn't asked again");
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "a miss isn't asked again");
+    }
+
+    /// The `client/` files are IOz2 (LZMA), named by their unpacked md5 (a real one from
+    /// Funcom's CDN, client/19/38e712793b753e32ae8a3ca14cdf71).
+    #[test]
+    fn ioz2_bodies_match_their_unpacked_md5() {
+        let raw = hex::decode(IOZ2_SAMPLE).unwrap();
+        assert!(hash_matches(&raw, &decode_ioz(raw.clone()), "1938e712793b753e32ae8a3ca14cdf71"));
+        assert!(!hash_matches(&raw, &raw, "0123456789abcdef0123456789abcdef"));
+        let mut bad = raw.clone();
+        bad[20] ^= 0xff; // (inside the LZMA stream)
+        assert!(!hash_matches(&bad, &bad, "1938e712793b753e32ae8a3ca14cdf71"));
+    }
+
+    const IOZ2_SAMPLE: &str = "494f7a32380000005d001000000001003897593b417589f267e0a18a134248397dbffffef59000";
+
+    #[test]
+    fn content_addressed_paths_have_one_spelling() {
+        let h = "c6c1".to_string() + &"0".repeat(25);
+        assert_eq!(upstream_key(&format!("lmo_live/RDB/res/1C/7/{}", h.to_uppercase())), (format!("rdb/res/1c/7/{h}"), Some(format!("1c7{h}"))));
+        assert_eq!(upstream_key(&format!("rdb/full/{}", "A".repeat(32))), (format!("rdb/full/{}", "a".repeat(32)), Some("a".repeat(32))));
+        assert_eq!(upstream_key("lmo_live/Data/x.bin"), ("lmo_live/Data/x.bin".to_string(), None));
+        // not an md5: not content-addressed
+        assert_eq!(upstream_key("rdb/full/abc").1, None);
     }
 
     #[test]

@@ -873,6 +873,20 @@ pub fn summary(c: &Character) -> (usize, usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tips_cant_be_achievements_or_auras() {
+        // every achievement and aura tag is recognised, so TutorialShown refuses it
+        for a in &TREE.all {
+            assert!(is_achievement(a.id));
+        }
+        for t in crate::minifigs::all() {
+            for tag in crate::auras::tags(t) {
+                assert!(crate::auras::is_aura_tag(tag), "{tag}");
+            }
+        }
+        assert!(!is_achievement(u32::MAX) && !crate::auras::is_aura_tag(u32::MAX));
+    }
+
     fn character() -> Character {
         Character {
             name: "t".into(),

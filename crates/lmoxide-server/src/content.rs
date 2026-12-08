@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{
-    LazyLock, Mutex,
+    Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -83,11 +83,43 @@ pub fn start() {
 
 // ------------------------------------------------------------------ named points
 
-/// Points saved in game since the content was loaded (`!point`): label, playfield, position.
-static SAVED_POINTS: LazyLock<Mutex<Vec<(String, u32, [f32; 3])>>> = LazyLock::new(Default::default);
+/// A point saved in game with `!point`. Kept in `<data-dir>/points.json`, outside the played
+/// content and the world editor's working copy, so saving one never leaves either git
+/// checkout with an uncommitted change.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedPoint {
+    pub name: String,
+    pub playfield: u32,
+    pub pos: [f32; 3],
+    /// Radians, 0 north, clockwise (as `!point` reports it in degrees).
+    pub heading: f32,
+    pub author: String,
+    /// Unix seconds.
+    pub saved_at: u64,
+}
 
-/// The named points (markers with a point shape) for the test commands: "NAME (area id)",
-/// playfield, position.
+/// Serialises `!point` saves (read, change, write).
+static POINTS_FILE: Mutex<()> = Mutex::new(());
+
+/// Where `!point` saves go.
+fn points_file() -> std::path::PathBuf {
+    crate::state::data_dir().join("points.json")
+}
+
+/// The points saved in `file` (none if it isn't there or can't be read).
+fn saved_points_in(file: &std::path::Path) -> Vec<SavedPoint> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+            tracing::warn!(file = %file.display(), "saved points unreadable: {e}");
+            Vec::new()
+        }),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The named points for the test commands (`!goto point`): the content's markers with a point
+/// shape ("NAME (area id)") and the points saved with `!point` ("NAME (saved)"), with playfield
+/// and position.
 pub fn points() -> Vec<(String, u32, [f32; 3])> {
     let c = crate::gamedata::get();
     let mut v: Vec<(String, u32, [f32; 3])> = c
@@ -100,40 +132,47 @@ pub fn points() -> Vec<(String, u32, [f32; 3])> {
             Some((format!("{} ({id})", if a.name.is_empty() { id.as_str() } else { a.name.as_str() }), pf, *pos))
         })
         .collect();
-    let saved = SAVED_POINTS.lock().unwrap();
-    v.retain(|p| !saved.iter().any(|s| s.0 == p.0));
-    v.extend(saved.iter().cloned());
+    v.extend(saved_points_in(&points_file()).into_iter().map(|p| (format!("{} (saved)", p.name), p.playfield, p.pos)));
     v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     v
 }
 
-/// `!point <name>`: a named point (marker) at `pos` facing `heading` in world `pf`'s content
-/// (its areas.json; the one of that name there is moved), tagged `review` for the world
-/// editor. What was saved.
+/// `!point <name>`: a named point at `pos` facing `heading` in world `pf`, saved in
+/// `<data-dir>/points.json` (one of that name in that world is moved). Not in any content tree:
+/// nothing in git changes. What was saved.
 pub fn save_point(pf: u32, name: &str, pos: [f32; 3], heading: f32, author: &str) -> Result<String, String> {
-    let dir = crate::gamedata::loaded_from().unwrap_or_else(|| crate::gamedata::dir(None));
-    let mut work = Work::open(&dir).map_err(|e| format!("{}: {e:#}", dir.display()))?;
-    let existing = work
-        .shown_in_world(RecordKind::Area, pf)
-        .into_iter()
-        .find(|k| work.get(k).is_some_and(|e| e.value.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(name))))
-        .map(|k| k.id.to_string());
-    let id = existing.unwrap_or_else(|| work.new_id("area", name, Some(pf)));
-    let round = |x: f32| (x * 100.0).round() / 100.0;
-    let record = json!({
-        "id": id, "name": name, "role": "marker",
-        "shape": { "point": { "pos": [round(pos[0]), round(pos[1]), round(pos[2])], "rot": (heading * 1000.0).round() / 1000.0 } },
-        "source": "surveyed", "tags": ["review"],
-        "comment": "Saved in game with !point.",
-    });
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    work.put(record, author, now).map_err(|e| format!("{e:?}"))?;
-    let label = format!("{name} ({id})");
-    let mut saved = SAVED_POINTS.lock().unwrap();
-    saved.retain(|s| s.0 != label);
-    saved.push((label, pf, pos));
-    info!(playfield = pf, point = %id, ?pos, heading, "named point saved");
-    Ok(format!("saved {id} at {:.2} {:.2} {:.2}, facing {:.0}° (0 north, 90 east); in the content from the next start", pos[0], pos[1], pos[2], heading.to_degrees()))
+    let file = points_file();
+    put_point(&file, SavedPoint { name: name.to_string(), playfield: pf, pos, heading, author: author.to_string(), saved_at: now })?;
+    info!(playfield = pf, point = name, ?pos, heading, "named point saved");
+    Ok(format!(
+        "saved point {name} at {:.2} {:.2} {:.2}, facing {:.0}° (0 north, 90 east), in {}",
+        pos[0],
+        pos[1],
+        pos[2],
+        heading.to_degrees(),
+        file.display()
+    ))
+}
+
+/// Puts `point` into `file`, replacing the one of the same name in the same world.
+fn put_point(file: &std::path::Path, mut point: SavedPoint) -> Result<(), String> {
+    let round = |x: f32| (x * 100.0).round() / 100.0;
+    point.pos = point.pos.map(round);
+    point.heading = (point.heading * 1000.0).round() / 1000.0;
+    let _one = POINTS_FILE.lock().unwrap();
+    let mut points = saved_points_in(file);
+    points.retain(|p| !(p.playfield == point.playfield && p.name.eq_ignore_ascii_case(&point.name)));
+    points.push(point);
+    let text = serde_json::to_string_pretty(&points).map_err(|e| e.to_string())?;
+    let io = |e: std::io::Error| format!("{}: {e}", file.display());
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    // through a temporary file: a crash leaves the old list, not half of one
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, text + "\n").map_err(io)?;
+    std::fs::rename(&tmp, file).map_err(io)
 }
 
 // ------------------------------------------------------------------ control routes
@@ -235,4 +274,26 @@ async fn reject(headers: HeaderMap, UrlPath((owner, name)): UrlPath<(String, Str
     let reason = body.and_then(|b| b.0.reason).filter(|r| !r.trim().is_empty());
     let branch = format!("contrib/{owner}/{name}");
     Ok(Json(crate::editor::review(move |ed| crate::editor::reject_branch(ed, &branch, &by, reason)).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `!point` saves go into their own file, and a name in the same world is moved.
+    #[test]
+    fn points_go_into_their_own_file() {
+        let dir = std::env::temp_dir().join(format!("lmoxide-point-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("points.json");
+        let point = |name: &str, playfield: u32, x: f32| SavedPoint { name: name.into(), playfield, pos: [x, 2.0, 3.0], heading: 0.5, author: "tester".into(), saved_at: 1 };
+        put_point(&file, point("Pad", 1200, 1.0)).unwrap();
+        put_point(&file, point("pad", 1200, 4.0)).unwrap();
+        put_point(&file, point("Pad", 4200, 1.0)).unwrap();
+        let saved = saved_points_in(&file);
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert!(saved.iter().any(|p| p.playfield == 1200 && p.pos[0] == 4.0 && p.name == "pad"));
+        assert!(saved_points_in(&dir.join("missing.json")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

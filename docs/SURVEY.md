@@ -89,6 +89,9 @@ passes on as they are.
 | smash rule | an achievement's `rule` (an achievement by lore id), or a rule-only `achievement` record named by `client_name` (`category:`, `drop:`, `find:`, `minifigure:` keys) |
 | feature | `features.json` (the registry; records name their feature) |
 
+Trigger walls in the working copy fire only for characters in the world editor's copies and their
+previews, never in the play modes: there they come from the played content, after review.
+
 Saves write the record's file at once (canonical form). The world editor's Definitions tab edits
 every other kind (NPCs, objects, skills, buffs, loot, items, minifigures, dialogues,
 achievements, regions, factions).
@@ -152,9 +155,15 @@ have slashes. The older path forms (`/objects/{id}`, `/playfields/{pf}/notes/{id
 `/playfields/{pf}/scripts/{id}`, `/smash-achievements/{key}`, `/branches/{editor}/{name}`) still
 work behind proxies that pass `%2F`, for older dev UIs.
 
+The `/players/{account}/...` routes act on that account's character: the one in the world
+editor's mode if it has one online, otherwise its character in a play mode (progression, maxed), so "Go to it" and wear work
+there too. `--editor-mode-only` (`LMOXIDE_EDITOR_MODE_ONLY`; `editor-mode-only = true` in the
+`[game]` table of lmoxide.toml) keeps them to the world editor's mode. Through lmoxide-api, a contributor may only name
+their own account (otherwise `403 not_your_character`); moderators and admins may name any.
+
 | Method | Path | Body | Answer |
 |---|---|---|---|
-| GET | `/surveyors` | | players online: `account_id`, `username`, `character_name`, `playfield` |
+| GET | `/surveyors` | | players online (only the world editor's mode with `--editor-mode-only`): `account_id`, `username`, `character_name`, `playfield` |
 | GET | `/catalog` | | what can be placed: `kind`, `name`, `monster_data`, `template`, `level`, `used`. Bouncers: one entry per pad look, `{kind: "bouncer", name: "Mortar (a)", monster_data: null, template: <visual id>, level: null, used}`; `place` puts one at the surveyor (facing their way) with no `target` yet |
 | GET | `/players/{account}/state` | | `PlayerState`: playfield, position, heading, selection, hidden ids, `shown_waves` (script id → wave id or `"all"`; a script that isn't there shows its first wave), what they wear, the playfield's `revision` |
 | POST | `/players/{account}/wear` | `{what: Placeable \| null}` | `PlayerState` |

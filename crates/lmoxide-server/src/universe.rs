@@ -46,7 +46,7 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>, mode: crate::instance::Mod
                 if challenge.is_empty() {
                     anyhow::bail!("AnswerChallenge before InitiateAuthentication");
                 }
-                let result = authenticate(&cfg, &conn, &username, &challenge, &answer).and_then(|(account, gm_level)| {
+                let result = authenticate_off_runtime(&cfg, conn.peer.ip(), &username, &challenge, &answer).await.and_then(|(account, gm_level)| {
                     // the world editor's mode is for editors only
                     let needed = if mode.rules().editor { cfg.world_editor_gm_level } else { cfg.play_gm_level };
                     if gm_level.max(cfg.default_gm_level) < needed {
@@ -104,7 +104,8 @@ struct LoginKeys {
 impl LoginKeys {
     fn new(ip: std::net::IpAddr, username: &str) -> Self {
         let name = username.to_ascii_lowercase();
-        LoginKeys { ip: format!("ip:{ip}"), pair: format!("user:{ip}:{name}"), user: format!("user:{name}") }
+        let ip = crate::security::ip_key(ip);
+        LoginKeys { pair: format!("user:{}:{name}", &ip[3..]), ip, user: format!("user:{name}") }
     }
 
     /// Whether this attempt may go on: the address and the pair under the usual limit, the
@@ -135,8 +136,27 @@ impl LoginKeys {
 }
 
 /// Checks a login; the account id and GM level, or why it was refused.
-fn authenticate(cfg: &Config, conn: &Conn, username: &str, challenge: &str, answer: &str) -> Result<(u32, u32), LoginStatus> {
-    let keys = LoginKeys::new(conn.peer.ip(), username);
+/// Password checks (Argon2) running at once, at most: each takes tens of ms of CPU and ~19 MiB.
+const PASSWORD_CHECKS: usize = 4;
+/// How long a login waits for a free password check before it's refused.
+const PASSWORD_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`authenticate`] on a blocking thread, at most [`PASSWORD_CHECKS`] at once: Argon2 on the
+/// runtime's workers stalled the game for everyone under a flood of logins.
+async fn authenticate_off_runtime(cfg: &Arc<Config>, ip: std::net::IpAddr, username: &str, challenge: &str, answer: &str) -> Result<(u32, u32), LoginStatus> {
+    static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PASSWORD_CHECKS);
+    let Ok(Ok(_permit)) = tokio::time::timeout(PASSWORD_CHECK_WAIT, CHECKS.acquire()).await else {
+        warn!("login refused: too many logins at once");
+        return Err(LoginStatus::SystemError);
+    };
+    let (cfg, username, challenge, answer) = (cfg.clone(), username.to_string(), challenge.to_string(), answer.to_string());
+    // (its log lines stay in the connection's span)
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(|| authenticate(&cfg, ip, &username, &challenge, &answer))).await.unwrap_or(Err(LoginStatus::SystemError))
+}
+
+fn authenticate(cfg: &Config, ip: std::net::IpAddr, username: &str, challenge: &str, answer: &str) -> Result<(u32, u32), LoginStatus> {
+    let keys = LoginKeys::new(ip, username);
     if !security::allowed(&keys.ip) {
         warn!("too many failed logins from this address, try again later");
         return Err(LoginStatus::AuthFailure);
@@ -212,7 +232,7 @@ fn authenticate(cfg: &Config, conn: &Conn, username: &str, challenge: &str, answ
     if state::maintenance().is_some() && gm_level == 0 {
         return Err(LoginStatus::MaintenanceMode);
     }
-    db.record_login(account.id, &conn.peer.ip().to_string()).map_err(internal)?;
+    db.record_login(account.id, &ip.to_string()).map_err(internal)?;
     Ok((account.id, gm_level))
 }
 

@@ -254,6 +254,12 @@ tools/funcom-cdn.sh &                                     # http://127.0.0.1:807
 LMOXIDE_UPSTREAM=http://127.0.0.1:8070/legoupm tools/dev-run.sh
 ```
 
+Files fetched from upstream are checked before they are served or cached: content-addressed
+paths (`rdb/res/...`, `rdb/full/<md5>`, `client/<a>/<b>`) must match the md5 in their name, of
+the body as sent, IOz1-inflated or IOz2-unpacked (LZMA: the `client/` files). Other paths are
+passed on but not cached. A cached file that doesn't match is not served; it is renamed to
+`<name>.unverified` (never deleted), and a good copy from upstream takes its place.
+
 Only the patch server talks to the CDN: clients get their patch address (`HttpPatchAddr`) from it
 and ask it for missing resources while playing, so the upstream is a server setting; installs made
 by the patcher don't change.

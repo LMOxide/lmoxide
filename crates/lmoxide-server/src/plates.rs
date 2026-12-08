@@ -17,6 +17,9 @@ use tracing::info;
 
 use crate::world;
 
+/// Each player's latest click-to-move walk (a counter: a walk task stops once it changes).
+static WALKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<lmoxide_net::types::Id32, u32>>> = std::sync::LazyLock::new(Default::default);
+
 pub const PLAYFIELD: u32 = 6300;
 const UNLIT: &str = "ruined_fort_floor_plate_2x2_b_medieval";
 const LIT: &str = "ruined_fort_floor_plate_2x2_c_medieval";
@@ -88,10 +91,17 @@ pub fn solved(pf: Pf) -> bool {
 
 /// A player moved to `pos` (keyboard), or walks a click-to-move path from `from` to `pos`
 /// (only its ends are reported): the plates under them light, along the path as they get there.
-pub fn moved(playfield: Pf, from: Option<[f32; 3]>, pos: [f32; 3]) {
+pub fn moved(player: lmoxide_net::types::Id32, playfield: Pf, from: Option<[f32; 3]>, pos: [f32; 3]) {
     if playfield.model() != PLAYFIELD || crate::instance::rules(playfield).editor {
         return;
     }
+    // a newer report ends the walk under way (one walk per player, not one task per message)
+    let walk = {
+        let mut walks = WALKS.lock().unwrap();
+        let n = walks.entry(player).or_default();
+        *n = n.wrapping_add(1);
+        *n
+    };
     let Some(from) = from else {
         step(playfield, pos);
         return;
@@ -101,10 +111,18 @@ pub fn moved(playfield: Pf, from: Option<[f32; 3]>, pos: [f32; 3]) {
     tokio::spawn(async move {
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
-            tokio::time::sleep(Duration::from_secs_f32(length / steps as f32 / WALK_SPEED)).await;
+            tokio::time::sleep(crate::secs(length / steps as f32 / WALK_SPEED)).await;
+            if WALKS.lock().unwrap().get(&player) != Some(&walk) {
+                return;
+            }
             step(playfield, [from[0] + (pos[0] - from[0]) * t, from[1] + (pos[1] - from[1]) * t, from[2] + (pos[2] - from[2]) * t]);
         }
     });
+}
+
+/// Forgets a player's walk (they left): a walk under way ends.
+pub fn left(player: lmoxide_net::types::Id32) {
+    WALKS.lock().unwrap().remove(&player);
 }
 
 /// Lights the plate at `pos` in copy `pf`, if any.
