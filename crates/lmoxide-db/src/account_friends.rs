@@ -57,6 +57,14 @@ pub enum Requested {
     Accepted(Vec<(u32, u32)>),
 }
 
+/// Requests an account may have waiting for an answer.
+pub const MAX_PENDING_REQUESTS: i64 = 25;
+/// Accounts an account may ask in an hour (asking the same one again counts once).
+pub const MAX_NEW_REQUESTS_PER_HOUR: i64 = 10;
+/// How long the bot doesn't DM a target about the same requester again, s (a request withdrawn
+/// and asked again is listed once this is over, if it still waits).
+pub const RENOTIFY_AFTER: i64 = 24 * 3600;
+
 /// The character pairs (low, high) of two accounts.
 fn character_pairs(conn: &Connection, a: u32, b: u32) -> rusqlite::Result<Vec<(u32, u32)>> {
     let mut stmt = conn.prepare(
@@ -138,10 +146,33 @@ impl Db {
             Some(FriendState::Outgoing) => Err(Error::Conflict("already asked".into())),
             Some(FriendState::Incoming) => Ok(Requested::Accepted(self.accept_account_friend(from, to)?)),
             None => {
-                self.conn().execute(
-                    "INSERT INTO account_friends (requester, target, created_at) VALUES (?1, ?2, ?3)",
-                    params![from, to, now()],
+                let mut conn = self.conn();
+                let tx = conn.transaction()?;
+                let t = now();
+                tx.execute(
+                    "DELETE FROM friend_request_history WHERE requested_at < ?1 AND (notified_at IS NULL OR notified_at < ?1)",
+                    [t - RENOTIFY_AFTER],
                 )?;
+                let pending: i64 =
+                    tx.query_row("SELECT count(*) FROM account_friends WHERE requester = ?1 AND accepted = 0", [from], |r| r.get(0))?;
+                if pending >= MAX_PENDING_REQUESTS {
+                    return Err(Error::Conflict(format!("{pending} friend requests are waiting for an answer: withdraw some first")));
+                }
+                let lately: i64 = tx.query_row(
+                    "SELECT count(*) FROM friend_request_history WHERE requester = ?1 AND target <> ?2 AND requested_at >= ?3",
+                    params![from, to, t - 3600],
+                    |r| r.get(0),
+                )?;
+                if lately >= MAX_NEW_REQUESTS_PER_HOUR {
+                    return Err(Error::TooMany("too many friend requests this hour: try again later".into()));
+                }
+                tx.execute("INSERT INTO account_friends (requester, target, created_at) VALUES (?1, ?2, ?3)", params![from, to, t])?;
+                tx.execute(
+                    "INSERT INTO friend_request_history (requester, target, requested_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (requester, target) DO UPDATE SET requested_at = excluded.requested_at",
+                    params![from, to, t],
+                )?;
+                tx.commit()?;
                 Ok(Requested::Sent)
             }
         }
@@ -225,9 +256,11 @@ impl Db {
             "SELECT r.id, r.username, t.id, t.username, t.discord_id, f.created_at
              FROM account_friends f JOIN accounts r ON r.id = f.requester JOIN accounts t ON t.id = f.target
              WHERE f.accepted = 0 AND f.notified_at IS NULL AND t.discord_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM friend_request_history h
+                               WHERE h.requester = f.requester AND h.target = f.target AND h.notified_at >= ?1)
              ORDER BY f.created_at, r.id",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([now() - RENOTIFY_AFTER], |r| {
             Ok(FriendRequestNotice {
                 requester_id: r.get(0)?,
                 requester_username: r.get(1)?,
@@ -241,11 +274,23 @@ impl Db {
     }
 
     /// The bot sent `target` the request from `requester`; false if there is no such request.
+    /// Remembered for the pair ([`RENOTIFY_AFTER`]), also if the request is withdrawn.
     pub fn mark_friend_request_notified(&self, requester: u32, target: u32) -> Result<bool> {
-        let n = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let t = now();
+        let n = tx.execute(
             "UPDATE account_friends SET notified_at = ?3 WHERE requester = ?1 AND target = ?2 AND accepted = 0",
-            params![requester, target, now()],
+            params![requester, target, t],
         )?;
+        if n > 0 {
+            tx.execute(
+                "INSERT INTO friend_request_history (requester, target, requested_at, notified_at) VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT (requester, target) DO UPDATE SET notified_at = excluded.notified_at",
+                params![requester, target, t],
+            )?;
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 }
@@ -303,6 +348,51 @@ mod tests {
         assert!(db.friends_of(last).unwrap().is_empty());
         assert_eq!(db.account_friend(b.id, a.id).unwrap().unwrap().state, FriendState::Incoming);
         assert!(matches!(db.request_account_friend(b.id, a.id), Err(Error::Invalid(_))));
+    }
+
+    /// Asking, withdrawing and asking again doesn't DM the target again within a day; requests
+    /// waiting and new ones an hour are limited.
+    #[test]
+    fn request_spam_is_limited() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.create_account("alice", None, 0).unwrap();
+        let b = db.create_account("bob", None, 0).unwrap();
+        db.link_discord(b.id, "100000000000000002").unwrap();
+        db.request_account_friend(a.id, b.id).unwrap();
+        assert_eq!(db.unnotified_friend_requests().unwrap().len(), 1);
+        assert!(db.mark_friend_request_notified(a.id, b.id).unwrap());
+        for _ in 0..3 {
+            db.remove_account_friend(a.id, b.id).unwrap();
+            db.request_account_friend(a.id, b.id).unwrap();
+            assert!(db.unnotified_friend_requests().unwrap().is_empty(), "not DMed again");
+        }
+        // a day later it is listed again (still waiting)
+        db.conn().execute("UPDATE friend_request_history SET notified_at = notified_at - ?1", [RENOTIFY_AFTER + 1]).unwrap();
+        assert_eq!(db.unnotified_friend_requests().unwrap().len(), 1);
+
+        // new accounts an hour
+        let others: Vec<u32> =
+            (0..MAX_NEW_REQUESTS_PER_HOUR + 1).map(|i| db.create_account(&format!("player{i}"), None, 0).unwrap().id).collect();
+        for &o in &others[..MAX_NEW_REQUESTS_PER_HOUR as usize - 1] {
+            db.request_account_friend(a.id, o).unwrap();
+        }
+        assert!(matches!(db.request_account_friend(a.id, others[others.len() - 1]), Err(Error::TooMany(_))));
+        // asking bob again doesn't count as new
+        db.remove_account_friend(a.id, b.id).unwrap();
+        db.request_account_friend(a.id, b.id).unwrap();
+
+        // requests waiting (each an hour apart)
+        for i in 0.. {
+            db.conn().execute("UPDATE friend_request_history SET requested_at = requested_at - 7200", []).unwrap();
+            let o = db.create_account(&format!("queued{i}"), None, 0).unwrap().id;
+            match db.request_account_friend(a.id, o) {
+                Ok(_) => {}
+                Err(Error::Conflict(m)) if m.contains("waiting") => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let outgoing = db.account_friends(a.id).unwrap().into_iter().filter(|f| f.state == FriendState::Outgoing).count();
+        assert_eq!(outgoing as i64, MAX_PENDING_REQUESTS);
     }
 
     fn sorted(mut v: Vec<u32>) -> Vec<u32> {

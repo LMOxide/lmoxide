@@ -70,6 +70,7 @@ impl From<lmoxide_db::Error> for ApiError {
             lmoxide_db::Error::UsernameTaken => Self::conflict("username already taken"),
             lmoxide_db::Error::NameTaken => Self::conflict("another account has a character with this name"),
             lmoxide_db::Error::Conflict(m) => Self::conflict(m),
+            lmoxide_db::Error::TooMany(m) => Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", m),
             e => Self::internal(e),
         }
     }

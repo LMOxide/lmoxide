@@ -121,8 +121,9 @@ async fn my_friends(State(state): State<Arc<AppState>>, auth: Auth) -> ApiResult
 /// you already, you are friends at once (`state: friends`). Any account.
 #[utoipa::path(post, path = "/v1/me/friends", tag = "friends", request_body = FriendRequest,
     responses((status = CREATED, body = AccountFriend), (status = NOT_FOUND, body = ErrorBody),
-        (status = CONFLICT, description = "Already friends or already asked", body = ErrorBody),
-        (status = UNPROCESSABLE_ENTITY, description = "Yourself", body = ErrorBody)))]
+        (status = CONFLICT, description = "Already friends, already asked, or too many requests waiting", body = ErrorBody),
+        (status = UNPROCESSABLE_ENTITY, description = "Yourself", body = ErrorBody),
+        (status = TOO_MANY_REQUESTS, description = "Too many accounts asked this hour", body = ErrorBody)))]
 async fn request_friend(
     State(state): State<Arc<AppState>>,
     auth: Auth,
