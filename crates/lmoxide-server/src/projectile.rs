@@ -906,6 +906,18 @@ fn full_update_turned(
     })
 }
 
+/// Whether the floats of a `CoreProjectileIIR` the server knows the layout of (HitTarget 1,
+/// HitPosition 2, Ricochet 5, DestroyOnPosition 6) are sane; other actions go as they are.
+fn sane_fields(action: u32, rest: &[u8]) -> bool {
+    let floats: &[usize] = match action {
+        1 => &[20, 24, 28],
+        2 | 6 => &[12, 16, 20],
+        5 => &[12, 16, 20, 24, 28, 32],
+        _ => &[],
+    };
+    floats.iter().all(|&i| crate::game::sane_float(rest, i, crate::game::MAX_COORD))
+}
+
 /// A `CoreProjectileIIR` from the caster's client (`blob` is the whole record, `rest` its body).
 /// Relayed to the others, except a straight shot's hits (the server's flight decides those, `fly`,
 /// and takes the client's word for one its flight missed); the end of a straight shot's flight
@@ -915,10 +927,16 @@ pub fn report(from: Id32, blob: &[u8], rest: &[u8]) {
     let f = |i: usize| rest.get(i..i + 4).map(|b| f32::from_be_bytes(b.try_into().unwrap()));
     let (Some(action), Some(kind), Some(instance)) = (u(0), u(4), u(8)) else { return };
     let id = Id32::new(kind, instance);
-    let (straight, orbiting) = match LIVE.lock().unwrap().get(&id).filter(|l| l.caster == from) {
-        Some(l) => (Some(l.flight.is_some()), l.orbit.is_some()),
-        None => (None, false),
+    let (straight, orbiting, others) = match LIVE.lock().unwrap().get(&id) {
+        Some(l) if l.caster == from => (Some(l.flight.is_some()), l.orbit.is_some(), false),
+        Some(_) => (None, false, true),
+        None => (None, false, false),
     };
+    if others || !sane_fields(action, rest) {
+        // someone else's shot (only its caster's client reports it), or fields the other
+        // clients shouldn't be sent
+        return;
+    }
     if orbiting {
         // the server moves orbiting shots and decides their hits (`circle_on`); the caster's
         // client stopping one at a wall or a hit isn't the others' business
@@ -1031,6 +1049,17 @@ fn remove(id: Id32, delay: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projectile_reports_are_sane() {
+        let mut ricochet = [0u8; 36];
+        ricochet[0..4].copy_from_slice(&5u32.to_be_bytes());
+        assert!(sane_fields(5, &ricochet));
+        ricochet[28..32].copy_from_slice(&f32::NAN.to_be_bytes());
+        assert!(!sane_fields(5, &ricochet));
+        assert!(!sane_fields(2, &ricochet[..16]), "cut short");
+        assert!(sane_fields(9, &[]), "an action the server doesn't read");
+    }
 
     /// A ricochet or chain starts a new leg from the bounce point, along the new direction, for
     /// the full range again.

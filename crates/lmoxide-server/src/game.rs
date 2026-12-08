@@ -742,14 +742,20 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        if let Some(p) = &presence {
+                        // (only a record whose fields are sane: the others' clients read them)
+                        if let Some(p) = &presence
+                            && relayable_move(kind, rest)
+                        {
                             world::broadcast(p.id(), vec![Bytes::copy_from_slice(blob)]);
                         }
                     }
                     Some("BehaviorControlCenterIIR_c") if rest.first() == Some(&BCC_FINISH_CHANNEL) => {
                         // Release of a held (channelled/charged) ability: same command, action 20.
-                        // Fire the charged shot; the record is meant for the other players too.
-                        if let Some(p) = &presence {
+                        // Fire the charged shot; the record is meant for the other players too
+                        // (when it parses and its ground point is sane).
+                        if let Some(p) = &presence
+                            && relayable_finish(rest)
+                        {
                             world::broadcast(p.id(), vec![Bytes::copy_from_slice(blob)]);
                         }
                         let client_id = parse_command(rest).and_then(|(m, _)| m.commandqueue_client_id);
@@ -2502,6 +2508,40 @@ fn reported_facing(rest: &[u8]) -> Option<[f32; 2]> {
     (len > 0.01).then(|| [x / len, z / len])
 }
 
+/// A float from a client's record that other clients may be sent: finite and at most `max`
+/// either way.
+pub(crate) fn sane_float(rest: &[u8], at: usize, max: f32) -> bool {
+    rest.get(at..at + 4).is_some_and(|b| f32::from_be_bytes(b.try_into().unwrap()).abs() <= max)
+}
+
+/// Positions: far beyond any map.
+pub(crate) const MAX_COORD: f32 = 1.0e6;
+/// Velocities, rotations and the like.
+const MAX_SMALL: f32 = 1.0e4;
+
+/// Whether a movement record from a client goes to the others: its positions, rotation and
+/// velocity there and sane (`CharDCMoveIIR_t`), its start and every waypoint (`MoveTaskIIR_c`,
+/// 1 to 64 of them). The layouts are `reported_facing`'s and `reported_motion`'s; bytes the
+/// server doesn't know the meaning of go as they are.
+fn relayable_move(kind: &str, rest: &[u8]) -> bool {
+    let all = |at: &[usize], max: f32| at.iter().all(|&i| sane_float(rest, i, max));
+    if kind == "CharDCMoveIIR_t" {
+        let Some(&flags) = rest.first() else { return false };
+        let (rotation, vel): (&[usize], usize) = if flags & 0x10 != 0 { (&[13, 17], 22) } else { (&[13, 17, 21, 25], 30) };
+        return all(&[1, 5, 9], MAX_COORD) && all(rotation, MAX_SMALL) && (flags & 0x04 != 0 || all(&[vel, vel + 4, vel + 8], MAX_SMALL));
+    }
+    let Some(n) = rest.get(28..32).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize) else { return false };
+    let points: Vec<usize> = [1, 5, 9].into_iter().chain((0..n.min(64) * 3).map(|i| 32 + 4 * i)).collect();
+    (1..=64).contains(&n) && all(&points, MAX_COORD) && sane_float(rest, 24, MAX_SMALL)
+}
+
+/// Whether a client's release of a held ability (BCC action 20) goes to the others: its command
+/// parses, and a MagicCommand ground point in it is sane.
+fn relayable_finish(rest: &[u8]) -> bool {
+    let Some((_, data)) = parse_command(rest) else { return false };
+    data.get(8) != Some(&0) || data.len() < 21 || [9, 13, 17].iter().all(|&i| sane_float(data, i, MAX_COORD))
+}
+
 /// How a movement IIR says the character moves: keyboard movement (`CharDCMoveIIR_t`: u8 flags,
 /// position, rotation (2 floats if flags & 0x10, else 4), u8 alignment, then the velocity unless
 /// flags & 0x04), or a click-to-move path (`MoveTaskIIR_c`: from the start along the waypoints, at
@@ -4141,6 +4181,34 @@ mod tests {
         assert!(!r.start(2, t0 + std::time::Duration::from_millis(200)), "A, B, A, B");
         assert!(r.start(1, t0 + SUMMON_RECHARGE));
         assert!(r.start(2, t0 + SUMMON_RECHARGE));
+    }
+
+    /// Movement records with non-finite or huge fields aren't relayed; well-formed ones are.
+    #[test]
+    fn relayed_movement_is_sane() {
+        let body = |r: Bytes| r[r.len() - 40..].to_vec();
+        let id = Id32::new(crate::territory::CHARACTER_TYPE, 1);
+        // CharDCMoveIIR_t as move_record writes it (flags 0x18, 2 rotation floats, velocity)
+        let ok = body(move_record(id, [1.0, 2.0, 3.0], 0.5, [4.0, 0.0, 1.0]));
+        assert_eq!(ok[0], 0x18);
+        assert!(relayable_move("CharDCMoveIIR_t", &ok));
+        for (at, v) in [(1, f32::NAN), (5, f32::INFINITY), (13, f32::NAN), (22, 1.0e30), (30, f32::NEG_INFINITY)] {
+            let mut bad = ok.clone();
+            bad[at..at + 4].copy_from_slice(&v.to_be_bytes());
+            assert!(!relayable_move("CharDCMoveIIR_t", &bad), "{at}");
+        }
+        assert!(!relayable_move("CharDCMoveIIR_t", &ok[..20]), "cut short");
+        // MoveTaskIIR_c as move_task_record writes it: 2 waypoints
+        let task = move_task_record(id, [1.0, 2.0, 3.0], [9.0, 2.0, 3.0]);
+        let ok = task[task.len() - 72..].to_vec();
+        assert!(relayable_move("MoveTaskIIR_c", &ok));
+        let mut bad = ok.clone();
+        bad[44..48].copy_from_slice(&f32::NAN.to_be_bytes());
+        assert!(!relayable_move("MoveTaskIIR_c", &bad), "a waypoint");
+        let mut bad = ok.clone();
+        bad[28..32].copy_from_slice(&1000u32.to_be_bytes());
+        assert!(!relayable_move("MoveTaskIIR_c", &bad), "too many waypoints");
+        assert!(!relayable_finish(&[BCC_FINISH_CHANNEL, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]), "no command");
     }
 
     #[test]
