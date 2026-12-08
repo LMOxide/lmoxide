@@ -1512,8 +1512,17 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                         story_reset_asked = Some(now);
                         crate::chat::system(character, &format!("This forgets your story progress (story quests, cinematics and conversations seen); achievements, minifigures and levels stay. Type /story reset confirm (or /story reset again) within {} seconds to do it.", STORY_RESET_CONFIRM.as_secs()));
                     }
-                } else if crate::devcmd::is_command(&message) && gm_level < crate::devcmd::gm_level_for(&message) {
-                    crate::chat::system(character, if gm_level < cfg.tester_gm_level { "Test commands need a GM level." } else { "This test command needs a higher GM level." });
+                } else if crate::devcmd::is_command(&message) && gm_level < crate::devcmd::gm_level_in(&message, editor_copy(place)) {
+                    crate::chat::system(
+                        character,
+                        if gm_level < cfg.tester_gm_level {
+                            "Test commands need a GM level."
+                        } else if gm_level >= crate::devcmd::gm_level_for(&message) {
+                            "This test command affects other players here: in this game mode it needs a higher GM level (the world editor allows it)."
+                        } else {
+                            "This test command needs a higher GM level."
+                        },
+                    );
                 } else if crate::devcmd::is_command(&message) {
                     // a test command (devcmd.rs), not relayed
                     let here = *pos.lock().unwrap();
@@ -1989,6 +1998,9 @@ pub async fn handle(mut conn: Conn, cfg: Arc<Config>) -> anyhow::Result<()> {
                             if crate::preview::of(to).is_some_and(|p| p.owner != Id32::new(crate::territory::CHARACTER_TYPE, character)) =>
                         {
                             crate::chat::system(character, "that copy is someone's preview");
+                        }
+                        crate::devcmd::Action::Enter(to, _, _, _) if gm_level < crate::state::levels().admin && !may_enter(mode, place, to, character) => {
+                            crate::chat::system(character, "that copy is another game mode's or another team's");
                         }
                         crate::devcmd::Action::Enter(to, at, rot, line) => {
                             crate::chat::system(character, &line);
@@ -2653,6 +2665,31 @@ const MAX_PATH_LENGTH: f32 = 600.0;
 fn path_start_ok(before: [f32; 3], from: [f32; 3], to: [f32; 3]) -> bool {
     let flat = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
     flat(before, from) <= MAX_PATH_START_OFF && flat(from, to) <= MAX_PATH_LENGTH
+}
+
+/// Whether copy `pf` is the world editor's or a preview: test commands there touch no play
+/// mode's players.
+fn editor_copy(pf: crate::instance::Pf) -> bool {
+    crate::instance::rules(pf).editor || crate::preview::of(pf).is_some()
+}
+
+/// Whether a test command (`!instance`, `!goto player`) may take `character` of game mode `mode`
+/// from copy `from` into copy `to` without the admin level: the same copy, their own preview, or
+/// a copy of their mode they could arrive in themselves (the world editor's, a main copy, an open
+/// world's, a teammate's); never another mode's or another team's.
+fn may_enter(mode: crate::instance::Mode, from: crate::instance::Pf, to: crate::instance::Pf, character: u32) -> bool {
+    if to == from || crate::preview::of(to).is_some_and(|p| p.owner == Id32::new(crate::territory::CHARACTER_TYPE, character)) {
+        return true;
+    }
+    if crate::instance::mode_of(to) != mode {
+        return false;
+    }
+    if mode.rules().editor || to.is_main() || crate::encounter::is_open_world(to.model()) {
+        return true;
+    }
+    crate::community::teammates(character)
+        .iter()
+        .any(|m| crate::world::whereabouts(Id32::new(crate::territory::CHARACTER_TYPE, *m)).is_some_and(|(pf, _)| pf == to))
 }
 
 /// Where a movement IIR says the character is (CharDCMoveIIR_t) or is heading
@@ -4141,6 +4178,26 @@ mod tests {
         assert!(!r.start(2, t0 + std::time::Duration::from_millis(200)), "A, B, A, B");
         assert!(r.start(1, t0 + SUMMON_RECHARGE));
         assert!(r.start(2, t0 + SUMMON_RECHARGE));
+    }
+
+    /// Test commands go only into copies the player could use: not another mode's, not another
+    /// team's pocket copy.
+    #[test]
+    fn test_commands_enter_usable_copies() {
+        use crate::instance::{Mode, Pf};
+        let (open, pocket) = (1200u32, 4400u32);
+        assert!(crate::encounter::is_open_world(open) && !crate::encounter::is_open_world(pocket));
+        let here = Mode::Progression.main(open);
+        assert!(may_enter(Mode::Progression, here, here, 1));
+        assert!(may_enter(Mode::Progression, here, Mode::Progression.main(pocket), 1));
+        assert!(may_enter(Mode::Progression, here, Pf::copy_of(open, 7), 1), "an open world's extra copy");
+        assert!(!may_enter(Mode::Progression, here, Mode::Maxed.main(open), 1), "another mode");
+        assert!(!may_enter(Mode::Progression, here, Pf::copy_of(pocket, 7), 1), "someone's pocket copy");
+        assert!(!may_enter(Mode::Maxed, Mode::Maxed.main(open), Pf::copy_of(pocket, 7), 1), "another mode's extra copy");
+        let editor = Mode::ALL.into_iter().find(|m| m.rules().editor).unwrap();
+        assert!(may_enter(editor, editor.main(open), editor.main(pocket), 1));
+        assert!(!may_enter(editor, editor.main(open), Mode::Progression.main(open), 1));
+        assert!(editor_copy(editor.main(pocket)) && !editor_copy(Mode::Maxed.main(pocket)));
     }
 
     #[test]

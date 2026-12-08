@@ -278,10 +278,32 @@ pub const TESTER_COMMANDS: &[&str] = &[
 /// The commands only admins have (`--admin-gm-level`).
 pub const ADMIN_COMMANDS: &[&str] = &["rename"];
 
+/// Contributors' commands that reach other players or shared state: other copies, everyone's
+/// aiming, a team for someone else, the copy's spawns, scripts, walls and the Underworld gate.
+/// In the play modes' copies (not the world editor's, not a preview) they need the admin level.
+/// (The testers' commands are left as docs/SECURITY.md gives them.)
+pub const PLAY_ADMIN_COMMANDS: &[&str] = &["instance", "aim", "team", "spawn", "script", "scripts", "wall", "keygate"];
+
+/// The command word of a line, in lower case.
+fn command_word(message: &str) -> String {
+    message.get(1..).unwrap_or("").split_whitespace().next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// The GM level a command line needs in a copy: `editor_copy` for the world editor's copies and
+/// previews, where testers and contributors have all of theirs ([`gm_level_for`]).
+pub fn gm_level_in(message: &str, editor_copy: bool) -> u32 {
+    let level = gm_level_for(message);
+    if !editor_copy && PLAY_ADMIN_COMMANDS.contains(&command_word(message).as_str()) {
+        level.max(crate::state::levels().admin)
+    } else {
+        level
+    }
+}
+
 /// The GM level a command line needs.
 pub fn gm_level_for(message: &str) -> u32 {
     let levels = crate::state::levels();
-    let cmd = message.get(1..).unwrap_or("").split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let cmd = command_word(message);
     if ADMIN_COMMANDS.contains(&cmd.as_str()) {
         levels.admin
     } else if TESTER_COMMANDS.contains(&cmd.as_str()) {
@@ -1131,6 +1153,23 @@ mod tests {
         // every tester command exists
         for cmd in TESTER_COMMANDS {
             assert!(COMMANDS.iter().any(|(usage, _)| usage[1..].split_whitespace().next() == Some(cmd)), "{cmd}");
+        }
+    }
+
+    /// In the play modes, commands that reach others or hand out progress need the admin level;
+    /// in the world editor's copies they need what they always did.
+    #[test]
+    fn play_modes_restrict_shared_commands() {
+        for line in ["!instance 3", "!aim lead", "!team bob", "!spawn 3 skeleton", "!wall open x", "!script start x", "!keygate open"] {
+            assert_eq!(gm_level_in(line, false), 4, "{line}");
+            assert_eq!(gm_level_in(line, true), 2, "{line}");
+        }
+        // the testers' commands, and the contributors' that touch only the caller, as before
+        for line in ["!goto boss 1", "!where", "!xp 100", "!stars 5", "!own Pirate Captain", "!smash", "!plates solve", "!fx 163540"] {
+            assert_eq!(gm_level_in(line, false), gm_level_for(line), "{line}");
+        }
+        for cmd in PLAY_ADMIN_COMMANDS {
+            assert!(!TESTER_COMMANDS.contains(cmd), "{cmd}");
         }
     }
 
