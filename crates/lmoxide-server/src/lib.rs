@@ -238,7 +238,8 @@ pub struct Config {
     #[arg(long, env = "LMOXIDE_LOGIN_PUBLIC_KEY_FILE")]
     pub login_public_key_file: Option<PathBuf>,
     /// The world editor's content working copy: a git clone of the content repository the
-    /// editor saves to (docs/WORLD-EDITOR-CONTENT.md; default: `--content-dir`).
+    /// editor saves to (docs/WORLD-EDITOR-CONTENT.md; default: <data-dir>/content-work, made
+    /// from `--content-dir` on the first start). It can't be `--content-dir` itself.
     #[arg(long, env = "LMOXIDE_EDITOR_CONTENT_DIR")]
     pub editor_content_dir: Option<PathBuf>,
     /// Where admins push merged contributor branches (the web UI's Push): a git remote (URL or
@@ -364,7 +365,14 @@ pub async fn serve(cfg: Config, storage: Storage) -> anyhow::Result<()> {
             branch: cfg.content_push_branch.clone(),
             key: cfg.content_push_key.clone(),
         });
-        editor::init(&cfg.editor_content_dir.clone().unwrap_or_else(|| play.clone()), &play, push);
+        match editor::work_dir(cfg.editor_content_dir.as_deref(), &storage.data_dir, &play) {
+            Ok(dir) => {
+                info!(dir = %dir.display(), configured = cfg.editor_content_dir.is_some(), "world editor working copy");
+                editor::init(&dir, &play, push);
+            }
+            // the world editor runs without content editing
+            Err(why) => tracing::error!("{why}; the world editor can't edit content"),
+        }
     }
     if cfg.runs(instance::Mode::Progression) || cfg.runs(instance::Mode::Maxed) {
         content::init();

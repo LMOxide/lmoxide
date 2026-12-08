@@ -92,6 +92,22 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// The world editor's working copy: `configured` (`--editor-content-dir`), or
+/// `<data_dir>/content-work`. Never the content the server plays, `play`: editor saves would go
+/// straight into it, with no branch or review (the error says so).
+pub fn work_dir(configured: Option<&Path>, data_dir: &Path, play: &Path) -> Result<PathBuf, String> {
+    let dir = configured.map_or_else(|| data_dir.join("content-work"), Path::to_path_buf);
+    if dir == play || same_dir(&dir, play) {
+        return Err(format!(
+            "the world editor's working copy (--editor-content-dir) is the content this server plays, {}: editor saves would change \
+             the played content without review. Set --editor-content-dir to another folder, or leave it out for {}",
+            play.display(),
+            data_dir.join("content-work").display()
+        ));
+    }
+    Ok(dir)
+}
+
 // ------------------------------------------------------------------ errors
 
 enum Error {
@@ -674,6 +690,21 @@ async fn catalog(UrlPath(name): UrlPath<String>, Query(q): Query<CatalogQuery>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The working copy defaults to <data-dir>/content-work, and is never the played content.
+    #[test]
+    fn work_dir_is_not_the_played_content() {
+        let root = std::env::temp_dir().join(format!("lmoxide-work-dir-{}", std::process::id()));
+        let (data, play, other) = (root.join("data"), root.join("content"), root.join("elsewhere"));
+        std::fs::create_dir_all(&play).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(work_dir(None, &data, &play).unwrap(), data.join("content-work"));
+        assert_eq!(work_dir(Some(&other), &data, &play).unwrap(), other);
+        assert!(work_dir(Some(&play), &data, &play).unwrap_err().contains("--editor-content-dir"));
+        // the same folder by another path
+        assert!(work_dir(Some(&root.join("data/../content")), &data, &play).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn edit_errors_map_to_statuses() {
