@@ -246,7 +246,7 @@ pub struct Change {
     /// `added`, `changed` or `removed`.
     pub change: &'static str,
     pub file: PathBuf,
-    /// Who saved it last (removed: who last had it).
+    /// Who saved it last (removed: who deleted it, else who last had it).
     pub author: String,
     pub before: Option<Value>,
     pub after: Option<Value>,
@@ -289,7 +289,8 @@ pub fn changes(work: &Work) -> anyhow::Result<Vec<Change>> {
                     key: k.clone(),
                     change: "removed",
                     file: file.clone(),
-                    author: author(b),
+                    // who deleted it, else who last had it
+                    author: work.deleted_by(k).map_or_else(|| author(b), str::to_string),
                     before: Some(b.clone()),
                     after: None,
                 });
@@ -501,10 +502,18 @@ mod tests {
             list,
             [
                 ("npc/a".to_string(), "changed", "ann"),
-                ("npc/b".to_string(), "removed", ""),
+                // credited to who deleted it, not to who last saved it
+                ("npc/b".to_string(), "removed", "ann"),
                 ("npc/c".to_string(), "added", "bob")
             ]
         );
+        // remembered across a restart; a record made again is no longer deleted
+        let mut again = Work::open(&dir).unwrap();
+        assert_eq!(again.deleted_by(&Key::live("npc/b")), Some("ann"));
+        again.put(json!({ "id": "npc/b" }), "bob", 6).unwrap();
+        assert_eq!(again.deleted_by(&Key::live("npc/b")), None);
+        assert!(Work::open(&dir).unwrap().deleted_by(&Key::live("npc/b")).is_none());
+        again.reset(&Key::live("npc/b"), None).unwrap();
         g(&[
             "-c",
             "user.name=server",

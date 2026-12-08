@@ -116,7 +116,13 @@ pub struct Work {
     used_by: HashMap<String, BTreeSet<UsedBy>>,
     /// Problems reading the tree (unreadable files, an id twice in a feature).
     pub notes: Vec<String>,
+    /// Who deleted records that are gone (`git::changes` credits the removal to them), kept in
+    /// [`DELETIONS_FILE`] of a git checkout.
+    deleted_by: BTreeMap<Key, String>,
 }
+
+/// Where a git checkout keeps who deleted its records (inside `.git`: not part of the content).
+const DELETIONS_FILE: &str = ".git/lmoxide-deleted-by.json";
 
 fn feature_of(v: &Value) -> String {
     v.get("feature")
@@ -154,7 +160,14 @@ impl Work {
             walker: Walker::new(),
             used_by: HashMap::new(),
             notes: Vec::new(),
+            deleted_by: BTreeMap::new(),
         };
+        if let Ok(text) = std::fs::read_to_string(dir.join(DELETIONS_FILE)) {
+            match serde_json::from_str::<Vec<(Key, String)>>(&text) {
+                Ok(list) => work.deleted_by = list.into_iter().collect(),
+                Err(e) => work.notes.push(format!("{DELETIONS_FILE}: {e}")),
+            }
+        }
         let mut files = Vec::new();
         walk(dir, &mut files);
         files.sort();
@@ -237,6 +250,25 @@ impl Work {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Who deleted record `key`, if it was deleted with [`Work::delete`] and not made again.
+    pub fn deleted_by(&self, key: &Key) -> Option<&str> {
+        self.deleted_by.get(key).map(String::as_str)
+    }
+
+    /// Remembers (or forgets, `None`) who deleted `key`; saved in a git checkout.
+    fn set_deleted_by(&mut self, key: &Key, author: Option<&str>) {
+        let changed = match author {
+            Some(a) => self.deleted_by.insert(key.clone(), a.to_string()).as_deref() != Some(a),
+            None => self.deleted_by.remove(key).is_some(),
+        };
+        if changed && self.dir.join(".git").is_dir() {
+            let list: Vec<(&Key, &String)> = self.deleted_by.iter().collect();
+            if let Ok(text) = serde_json::to_string(&list) {
+                let _ = std::fs::write(self.dir.join(DELETIONS_FILE), text);
+            }
+        }
     }
 
     pub fn get(&self, key: &Key) -> Option<&Entry> {
@@ -594,6 +626,7 @@ impl Work {
         }
         self.records.insert(key.clone(), Entry { value, file: file.clone() });
         self.index(key);
+        self.set_deleted_by(key, None);
         self.write(&file)
     }
 
@@ -772,6 +805,7 @@ impl Work {
             }
         }
         self.take_out(key)?;
+        self.set_deleted_by(key, Some(author));
         Ok(changed)
     }
 
