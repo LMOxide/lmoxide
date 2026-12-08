@@ -62,6 +62,17 @@ fn code_digest(normalized: &str) -> Vec<u8> {
     Sha256::digest(normalized.as_bytes()).to_vec()
 }
 
+/// Stores code `raw` for the Discord account and purpose, replacing its last one. A code live
+/// for someone else (`code_hash` is unique) is a constraint error, never replaced: `INSERT OR
+/// REPLACE` would delete their row.
+fn put_code(conn: &rusqlite::Connection, discord_id: &str, purpose: CodePurpose, raw: &str, at: i64, expires: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO discord_codes (discord_id, purpose, code_hash, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (discord_id, purpose) DO UPDATE SET code_hash = excluded.code_hash, created_at = excluded.created_at, expires_at = excluded.expires_at",
+        params![discord_id, purpose.as_str(), code_digest(raw), at, expires],
+    )
+}
+
 impl Db {
     /// Links the account to a Discord account. Conflict if either is linked already.
     pub fn link_discord(&self, account_id: u32, discord_id: &str) -> Result<()> {
@@ -113,12 +124,7 @@ impl Db {
         loop {
             let raw: String =
                 (0..CODE_LEN).map(|_| CODE_ALPHABET[rand::random_range(0..CODE_ALPHABET.len())] as char).collect();
-            let res = conn.execute(
-                "INSERT OR REPLACE INTO discord_codes (discord_id, purpose, code_hash, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![discord_id, purpose.as_str(), code_digest(&raw), t, t + ttl_secs],
-            );
-            match res {
+            match put_code(&conn, discord_id, purpose, &raw, t, t + ttl_secs) {
                 Ok(_) => return Ok((format!("{}-{}", &raw[..4], &raw[4..]), t + ttl_secs)),
                 // the same code live for someone else (code_hash is unique): draw again
                 Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {}
@@ -158,6 +164,29 @@ fn link(a: Account) -> DiscordLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A code live for someone else is refused (and drawn again), never taking their row; the
+    /// same account's last code for the purpose is replaced.
+    #[test]
+    fn code_collisions_draw_again() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn();
+        let (a, b, later) = ("100000000000000001", "100000000000000002", now() + 1000);
+        put_code(&conn, a, CodePurpose::Link, "AAAAAAAA", 1, later).unwrap();
+        let err = put_code(&conn, b, CodePurpose::Link, "AAAAAAAA", 2, later).unwrap_err();
+        assert!(matches!(err, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::ConstraintViolation));
+        put_code(&conn, a, CodePurpose::Link, "BBBBBBBB", 3, later).unwrap();
+        let rows: Vec<(String, i64)> = conn
+            .prepare("SELECT discord_id, created_at FROM discord_codes ORDER BY discord_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, [(a.to_string(), 3)]);
+        drop(conn);
+        assert_eq!(db.take_discord_code("BBBB-BBBB", CodePurpose::Link).unwrap().as_deref(), Some(a));
+    }
 
     #[test]
     fn links() {
