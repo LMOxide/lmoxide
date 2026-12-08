@@ -19,6 +19,11 @@ use crate::work::{Key, Work};
 
 /// Where merged, reset and deleted branches' commits are kept (for the lists).
 const HISTORY: &str = "refs/contrib-history/";
+/// Branches one editor may have (open, merged and reset ones: all but deleted ones). Each
+/// listing describes every branch with several git commands.
+pub const MAX_BRANCHES_PER_OWNER: usize = 50;
+/// Closed branches (merged, reset, deleted) a listing shows: the latest.
+pub const MAX_CLOSED_LISTED: usize = 200;
 
 /// A contributor's branch: `contrib/<owner_key of their name>/<slug of the branch's name>`.
 pub fn branch_of(author: &str, name: &str) -> String {
@@ -336,6 +341,11 @@ fn describe(dir: &Path, branch: &str, tip: &str, rv: &Review, closed: Option<Clo
 /// Every contributor branch: the open ones, then the closed ones (merged, reset, deleted),
 /// each oldest first.
 pub fn list(dir: &Path) -> anyhow::Result<Vec<Branch>> {
+    list_closed_up_to(dir, MAX_CLOSED_LISTED)
+}
+
+/// As [`list`], with at most `max_closed` closed branches: the latest.
+fn list_closed_up_to(dir: &Path, max_closed: usize) -> anyhow::Result<Vec<Branch>> {
     let rv = review(dir);
     let mut open = Vec::new();
     for line in git(dir, &["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/contrib/"])?.lines() {
@@ -343,12 +353,14 @@ pub fn list(dir: &Path) -> anyhow::Result<Vec<Branch>> {
         open.push(describe(dir, branch, tip, &rv, None)?);
     }
     open.sort_by_key(|b| b.updated);
+    // the latest closed ones only (described after choosing: each takes several git commands)
+    let history = git(dir, &["for-each-ref", "--format=%(objectname)", HISTORY])?;
+    let mut tips: Vec<(&str, &Closed)> = history.lines().filter_map(|l| rv.closed.get(l.trim()).map(|c| (l.trim(), c))).collect();
+    tips.sort_by_key(|(_, c)| c.at);
     let mut closed = Vec::new();
-    for line in git(dir, &["for-each-ref", "--format=%(objectname)", HISTORY])?.lines() {
-        let Some(c) = rv.closed.get(line.trim()) else { continue };
-        closed.push(describe(dir, &c.branch.clone(), line.trim(), &rv, Some(c.clone()))?);
+    for (tip, c) in tips.iter().skip(tips.len().saturating_sub(max_closed)) {
+        closed.push(describe(dir, &c.branch.clone(), tip, &rv, Some((*c).clone()))?);
     }
-    closed.sort_by_key(|b| b.closed.as_ref().map_or(0, |c| c.at));
     open.extend(closed);
     Ok(open)
 }
@@ -402,6 +414,11 @@ pub fn commit(work: &Work, changes: &[Change], author: &str, by: &str, name: &st
     let branch = branch_of(author, name);
     let refname = format!("refs/heads/{branch}");
     let old = rev(dir, &refname);
+    if old.is_none() {
+        let prefix = format!("refs/heads/contrib/{}/", owner_key(author));
+        let have = git(dir, &["for-each-ref", "--format=%(refname)", &prefix])?.lines().count();
+        anyhow::ensure!(have < MAX_BRANCHES_PER_OWNER, "{author} has {have} branches, the most there may be: commit to one of them, or delete some");
+    }
     let base = match &old {
         Some(h) => h.clone(),
         None => rev(dir, "HEAD").ok_or_else(|| anyhow::anyhow!("the working copy has no commit"))?,
@@ -719,6 +736,36 @@ mod tests {
 
     fn lvl(v: &Option<Value>) -> u64 {
         v.as_ref().unwrap()["level"].as_u64().unwrap()
+    }
+
+    /// An editor's branches are limited; a listing shows only the latest closed branches.
+    #[test]
+    fn branches_and_listings_are_capped() {
+        let dir = tree("caps");
+        let mut work = Work::open(&dir).unwrap();
+        level(&mut work, "a", 2, "ann");
+        let changes = of(&work, "ann", "a");
+        for i in 0..MAX_BRANCHES_PER_OWNER {
+            // (each its own commit: closed branches are known by their tip)
+            commit(&work, &changes, "ann", "ann", &format!("b{i}"), &format!("A to 2, try {i}")).unwrap();
+        }
+        let err = commit(&work, &changes, "ann", "ann", "one more", "A to 2").unwrap_err();
+        assert!(format!("{err:#}").contains("branches"), "{err:#}");
+        // one of the branches it has still takes commits
+        level(&mut work, "a", 3, "ann");
+        commit(&work, &of(&work, "ann", "a"), "ann", "ann", "b0", "A to 3").unwrap();
+        // someone else isn't affected
+        level(&mut work, "b", 2, "bob");
+        commit(&work, &of(&work, "bob", "b"), "bob", "bob", "b0", "B to 2").unwrap();
+        // deleting makes room, and closes the branch
+        for i in 0..3 {
+            reset(&dir, &format!("contrib/ann/b{i}"), "ann", true, 10 + i as u64).unwrap();
+        }
+        commit(&work, &of(&work, "ann", "a"), "ann", "ann", "one more", "A to 3").unwrap();
+        let closed = |l: Vec<Branch>| l.into_iter().filter(|b| b.closed.is_some()).map(|b| b.branch).collect::<Vec<_>>();
+        assert_eq!(closed(list(&dir).unwrap()).len(), 3);
+        assert_eq!(closed(list_closed_up_to(&dir, 2).unwrap()), ["contrib/ann/b1", "contrib/ann/b2"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
