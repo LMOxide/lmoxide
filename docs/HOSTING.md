@@ -348,5 +348,15 @@ does, and serve the web UI and dev UI from their release files.
 
 </details>
 
+<details>
+<summary>On Pelican Panel</summary>
+
+[`pelican/egg-lmoxide.json`](../pelican/egg-lmoxide.json) is an egg for [Pelican Panel](https://pelican.dev).
+It installs the release tarball and runs `lmoxide` from it. The server's variables and allocations set the
+ports, the public host, registration and the client folders. [pelican/README.md](../pelican/README.md) lists
+the variables, the ports and how to mount the game clients read-only.
+
+</details>
+
 Before opening the server to the internet, read the deployment checklist in
 [SECURITY.md](SECURITY.md).
