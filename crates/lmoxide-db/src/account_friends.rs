@@ -67,6 +67,20 @@ fn character_pairs(conn: &Connection, a: u32, b: u32) -> rusqlite::Result<Vec<(u
     rows.collect()
 }
 
+/// The most character friendships accepting one account friend makes. With the game's character
+/// slots (4 per mode) two accounts have far fewer; more means characters made around the slots,
+/// and inserting them all would hold the write lock for long.
+pub const MAX_CHARACTER_PAIRS: i64 = 1024;
+
+/// How many character pairs two accounts have.
+fn pair_count(conn: &Connection, a: u32, b: u32) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT (SELECT count(*) FROM characters WHERE account_id = ?1) * (SELECT count(*) FROM characters WHERE account_id = ?2)",
+        params![a, b],
+        |r| r.get(0),
+    )
+}
+
 /// A new character `id` of `account` becomes friends with the characters of the account's
 /// friends (inside [`Db::save_character`]'s transaction).
 pub(crate) fn befriend_new_character(conn: &Connection, id: u32, account: u32, at: i64) -> rusqlite::Result<()> {
@@ -135,10 +149,17 @@ impl Db {
 
     /// `target` accepts `requester`'s request: every character of each becomes friends with
     /// every character of the other. Returns the character friendships (low, high) that are new.
+    /// Refused (the request kept) when that is more than [`MAX_CHARACTER_PAIRS`].
     pub fn accept_account_friend(&self, target: u32, requester: u32) -> Result<Vec<(u32, u32)>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let t = now();
+        let pairs = pair_count(&tx, requester, target)?;
+        if pairs > MAX_CHARACTER_PAIRS {
+            return Err(Error::Invalid(format!(
+                "the two accounts have too many characters to befriend them all ({pairs} pairs, at most {MAX_CHARACTER_PAIRS}): delete some first"
+            )));
+        }
         let n = tx.execute(
             "UPDATE account_friends SET accepted = 1, accepted_at = ?3 WHERE requester = ?1 AND target = ?2 AND accepted = 0",
             params![requester, target, t],
@@ -259,6 +280,29 @@ mod tests {
             story: Default::default(),
             speed: 1.0,
         }
+    }
+
+    /// Accounts with characters made around the slots can't be befriended: it would insert
+    /// every pair at once.
+    #[test]
+    fn too_many_pairs_are_refused() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.create_account("alice", None, 0).unwrap();
+        let b = db.create_account("bob", None, 0).unwrap();
+        let mut last = 0;
+        for (account, n) in [(a.id, 32), (b.id, 33)] {
+            for i in 0..n {
+                last = db.new_character_id().unwrap();
+                db.save_character(last, account, &character(&format!("c{account}x{i}"))).unwrap();
+            }
+        }
+        assert!(32 * 33 > MAX_CHARACTER_PAIRS);
+        db.request_account_friend(a.id, b.id).unwrap();
+        assert!(matches!(db.accept_account_friend(b.id, a.id), Err(Error::Invalid(_))));
+        // nothing made, the request still there
+        assert!(db.friends_of(last).unwrap().is_empty());
+        assert_eq!(db.account_friend(b.id, a.id).unwrap().unwrap().state, FriendState::Incoming);
+        assert!(matches!(db.request_account_friend(b.id, a.id), Err(Error::Invalid(_))));
     }
 
     fn sorted(mut v: Vec<u32>) -> Vec<u32> {
